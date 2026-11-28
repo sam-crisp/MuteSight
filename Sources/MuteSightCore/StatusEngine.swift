@@ -72,6 +72,11 @@ public final class StatusEngine {
         /// Smoothing time constants, seconds.
         public var overlayTau = 1.2
         public var textTau = 3.0
+        /// After a badge shows a countdown, keep treating the screen as an ad until the countdown runs out (plus this
+        /// grace), even if the badge isn't read or an end card hides it. Cleared early when the show's overlays return.
+        public var countdownGraceSeconds = 2.0
+        /// Logo (and score bar, if one was learned) above this means the show is clearly back, ending a countdown hold.
+        public var overlaysBackAbove = 0.75
         /// Overlay score above which the logo / score bar counts as present.
         public var presentAbove = 0.5
         /// Weights in the content-likelihood score (log-odds).
@@ -95,6 +100,8 @@ public final class StatusEngine {
     private var preview = TimeSmoother(timeConstant: 3)
     private var adText = TimeSmoother(timeConstant: 3)
     private var lastBadge: (time: Double, badge: AdBadge)?
+    /// When the last countdown said the ad break ends.
+    private var adEndsAt: Double?
     private var lastSportsTextAt: Double?
     private var logoEverSeen = false
     private var scoreBarEverSeen = false
@@ -124,8 +131,12 @@ public final class StatusEngine {
             if b > config.presentAbove { scoreBarEverSeen = true }
         }
         if let items = s.text {
-            let cues = ScreenTextParser.parse(items)
-            if let badge = cues.adBadge { lastBadge = (t, badge) }
+            let hint = lastBadge.flatMap { t - $0.time < 30 ? $0.badge.box : nil }
+            let cues = ScreenTextParser.parse(items, badgeHint: hint)
+            if let badge = cues.adBadge {
+                lastBadge = (t, badge)
+                if let left = badge.remainingSeconds { adEndsAt = t + Double(left) }
+            }
             preview.update(cues.previewScore, at: t)
             adText.update(cues.adTextScore, at: t)
             if cues.looksLikeSportsScoreBar { lastSportsTextAt = t }
@@ -144,9 +155,22 @@ public final class StatusEngine {
         let adTextNow = adText.value ?? 0
         let sportsText = lastSportsTextAt.map { t - $0 < 6 } ?? false
 
+        // Countdown hold: the badge said how long the break lasts, so stay on "ad" until then.
+        let overlaysBack = logoEverSeen && (logoNow ?? 0) > config.overlaysBackAbove
+            && (!scoreBarEverSeen || (barNow ?? 0) > config.overlaysBackAbove)
+        var countdownHold = false
+        if let end = adEndsAt {
+            if t > end + config.countdownGraceSeconds || (badge == nil && overlaysBack) {
+                adEndsAt = nil
+            } else {
+                countdownHold = badge == nil
+            }
+        }
+        let adEvidence = badge != nil || countdownHold
+
         // 2. Content likelihood (log-odds sum).
         var z = config.prior
-        if badge != nil { z += config.badgeWeight }
+        if adEvidence { z += config.badgeWeight }
         if let l = logoNow, logoEverSeen { z += config.logoWeight * (l - 0.5) * 2 }
         if let b = barNow, scoreBarEverSeen { z += config.scoreBarWeight * (b - 0.5) * 2 }
         if sportsText { z += 0.8 }
@@ -156,12 +180,12 @@ public final class StatusEngine {
 
         // 3. Phase, with a short dwell so it doesn't flicker.
         let raw: StatusSnapshot.Phase
-        if badge != nil { raw = .ad }
+        if adEvidence { raw = .ad }
         else if likelihood >= config.contentAbove { raw = .content }
         else if previewNow >= 0.5 { raw = .preview }
         else if likelihood <= config.adBelow { raw = .ad }
         else { raw = .unsure }
-        updatePhase(raw, at: t, immediate: badge != nil)
+        updatePhase(raw, at: t, immediate: adEvidence)
 
         // 4. Dots.
         var dots: [Dot] = []
@@ -173,6 +197,8 @@ public final class StatusEngine {
         let adDetail: String
         if let badge {
             adDetail = "Badge \"\(badge.text)\"" + (badge.remainingSeconds.map { ", \(BreakTimer.mmss(Double($0))) left" } ?? "")
+        } else if countdownHold, let end = adEndsAt {
+            adDetail = "Badge countdown: about \(BreakTimer.mmss(max(0, end - t))) left"
         } else if stablePhase == .ad {
             adDetail = "Logo and score bar gone"
         } else {
@@ -180,7 +206,7 @@ public final class StatusEngine {
         }
         dots.append(Dot(kind: .ad,
                         level: stablePhase == .ad ? .on : (raw == .ad || raw == .unsure) && likelihood < 0.5 ? .uncertain : .off,
-                        confidence: badge != nil ? 0.95 : abs(likelihood - 0.5) * 2, value: nil, detail: adDetail))
+                        confidence: badge != nil ? 0.95 : countdownHold ? 0.85 : abs(likelihood - 0.5) * 2, value: nil, detail: adDetail))
 
         let previewLevel: DotLevel = stablePhase == .preview ? .on : previewNow >= 0.25 ? .uncertain : .off
         let previewDetail = previewNow > 0.05 ? String(format: "Promo words (%.0f%%)", previewNow * 100) : "No promo words"
@@ -206,7 +232,9 @@ public final class StatusEngine {
                         detail: String(format: "%.0f%% likely content", likelihood * 100)))
 
         return StatusSnapshot(time: t, dots: dots, contentLikelihood: likelihood, phase: stablePhase,
-                              adBadgeText: badge?.text, adSecondsRemaining: badge?.remainingSeconds)
+                              adBadgeText: badge?.text,
+                              adSecondsRemaining: badge?.remainingSeconds
+                                ?? (countdownHold ? adEndsAt.map { Int(max(0, $0 - t).rounded()) } : nil))
     }
 
     private func updatePhase(_ raw: StatusSnapshot.Phase, at t: Double, immediate: Bool) {
