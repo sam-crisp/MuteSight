@@ -1,0 +1,58 @@
+# MuteSight configuration. Copy to mutesight.yaml, then run `mutesight calibrate`.
+
+# Camera: webcam index (0 = built-in laptop camera), a video file, or a stream URL.
+#   ESP32-CAM (CameraWebServer sketch): http://192.168.1.50:81/stream
+#   iPhone running an IP-camera app:     rtsp://192.168.1.60:8554/live  (URL varies by app)
+source: 0
+fps: 5                      # frames analyzed per second; 3-5 is plenty
+
+screen:
+  width: 960                # everything is analyzed on a flattened 960x540 image
+  height: 540
+  corners: null             # TV corners in camera pixels; set by `mutesight calibrate`
+
+dark_threshold: 18          # mean brightness below this = black frame (ignored)
+
+engine:
+  mute_after_s: 1.5         # continuous ad evidence needed before muting
+  unmute_after_s: 0.5       # program evidence needed before unmuting (keep this short)
+  max_mute_s: 300           # safety valve: never stay muted longer than this
+  cooldown_after_forced_unmute_s: 60
+  decisive_confidence: 0.8  # cheap detectors this sure => skip the vision LLM
+
+detectors:
+  logo:                     # network logo / score bug presence. Main detector.
+    enabled: true
+    threshold: 0.55         # raise if ads get mistaken for program, lower if program gets muted
+    mode: edges             # edges (robust to see-through logos) or gray
+    regions: []             # filled by calibrate: {name, rect: [x,y,w,h], template, pad}
+
+  ocr:                      # reads "Ad 1 of 3" / "Ad 0:24" badges in streaming apps
+    enabled: false          # pip install "mutesight[ocr]"
+    interval_s: 1.0
+    rects: []               # optional [x,y,w,h] crops (faster); empty = whole screen
+    patterns: null          # regex list; null = built-in defaults
+
+  vision_llm:               # asks a vision model "is this an ad?" when the above are unsure
+    enabled: false
+    provider: anthropic     # anthropic (needs ANTHROPIC_API_KEY) or ollama (local, free)
+    model: claude-haiku-5-5 # for ollama, a vision model you've pulled
+    interval_s: 5
+    only_when_uncertain: true
+    api_key_env: ANTHROPIC_API_KEY
+    ollama_host: http://localhost:11434
+
+controller:
+  type: dryrun              # dryrun | samsung | smartthings | broadlink
+  samsung:                  # local network, fast. pip install "mutesight[samsung]"
+    host: 192.168.1.20
+    port: 8002
+    token_file: samsung-token.txt
+    name: MuteSight
+  smartthings:              # cloud; explicit mute/unmute. See docs/SMARTTHINGS.md
+    device_id: ""
+    token_env: SMARTTHINGS_TOKEN
+    oauth: null             # {token_file: smartthings-oauth.json} for always-on use
+  broadlink:                # any IR remote via a Broadlink RM blaster (experimental)
+    host: ""
+    mute_code_hex: ""
