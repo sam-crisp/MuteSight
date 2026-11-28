@@ -89,7 +89,9 @@ struct DotRow: View {
             return v >= 0.65 ? .green : v <= 0.35 ? .red : .yellow
         }
         switch dot.level {
-        case .unknown, .off where kind != .sound:
+        case .unknown:
+            return .gray
+        case .off where kind != .sound:
             return .gray
         case .uncertain:
             return .yellow

@@ -100,6 +100,11 @@ public final class OverlayDetector {
         public var best: Double? { scores.values.max() }
         /// Name of the region that scored best.
         public var bestRegion: String? { scores.max { $0.value < $1.value }?.key }
+
+        public init(scores: [String: Double], maskFractions: [String: Double]) {
+            self.scores = scores
+            self.maskFractions = maskFractions
+        }
     }
 
     public func reset() {
