@@ -1,0 +1,42 @@
+# Generate the Xcode project with XcodeGen:  brew install xcodegen && cd App && xcodegen
+name: MuteSight
+options:
+  bundleIdPrefix: com.mutesight
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  MuteSightKit:
+    path: ..
+targets:
+  MuteSight:
+    type: application
+    platform: iOS
+    sources:
+      - MuteSight
+    dependencies:
+      - package: MuteSightKit
+        product: MuteSightCore
+      - package: MuteSightKit
+        product: MuteSightVision
+    info:
+      path: MuteSight/Info.plist
+      properties:
+        CFBundleDisplayName: MuteSight
+        NSCameraUsageDescription: MuteSight watches your TV screen to tell shows from ads. Video stays on your iPhone.
+        NSMicrophoneUsageDescription: MuteSight listens to how loud the room is to tell whether the TV sound is on. Audio stays on your iPhone.
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationPortrait
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mutesight.app
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
