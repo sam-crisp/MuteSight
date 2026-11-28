@@ -30,6 +30,8 @@ struct Labels: Decodable {
     var tolerance: Double?
     /// Seconds at the start that are not scored, while the detectors learn the logo and score bar.
     var warmup: Double?
+    /// Expected sound dot for the whole clip ("on" or "off"), when known.
+    var sound: String?
     var segments: [Segment]
 }
 
@@ -93,6 +95,8 @@ var scored = 0
 var agreed = 0
 var mismatches: [String] = []
 var processing: [Double] = []
+var soundScored = 0
+var soundAgreed = 0
 var lastSnapshotAt = -Double.infinity
 
 let done = DispatchSemaphore(value: 0)
@@ -125,6 +129,10 @@ Task.detached {
         if let labels, let truth = labels.segments.first(where: { s.time >= $0.start && s.time < $0.end }) {
             let tol = labels.tolerance ?? 2
             let nearBoundary = labels.segments.contains { abs(s.time - $0.start) < tol || abs(s.time - $0.end) < tol }
+            if let expected = labels.sound, s.time >= (labels.warmup ?? 8) {
+                soundScored += 1
+                if s.dot(.sound).level.rawValue == expected { soundAgreed += 1 }
+            }
             if !nearBoundary && s.time >= (labels.warmup ?? 8) {
                 scored += 1
                 let predicted: String
@@ -157,5 +165,8 @@ if labels != nil {
     let accuracy = scored > 0 ? Double(agreed) / Double(scored) : 0
     print(String(format: "\nAgreement with labels: %d of %d seconds (%.0f%%)", agreed, scored, accuracy * 100))
     for m in mismatches.prefix(20) { print("  " + m) }
+    if soundScored > 0 {
+        print(String(format: "Sound dot matched \"%@\" for %d of %d seconds", labels!.sound! as NSString, soundAgreed, soundScored))
+    }
     exit(accuracy >= minAccuracy ? 0 : 1)
 }
