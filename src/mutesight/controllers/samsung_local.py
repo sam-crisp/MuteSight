@@ -41,6 +41,11 @@ class SamsungLocalController(ToggleController):
             self.tv = self._cls(**self._args)
         return self.tv
 
+    def warm_up(self) -> None:
+        # TLS + WebSocket handshake (and the one-time "Allow?" prompt) happen here,
+        # not on the first ad.
+        self._client().open()
+
     def toggle(self) -> None:
         for attempt in (1, 2):
             try:

@@ -27,7 +27,7 @@ Target: an ESP32-S3 with 8 MB PSRAM and an OV2640/OV5640 camera, plus a 940 nm I
 | Capture | `esp_camera` at QVGA/VGA grayscale, ~3 fps |
 | Rectify | Precompute a lookup table from the 4 corners (one-time); warp only the logo windows, not the whole frame |
 | Logo detect | Blur + Sobel/Canny + NCC on a ~100×55 template; ESP-DSP for speed. Templates are made on the laptop and copied to flash |
-| Engine | Direct C++ port of `engine.py` (~80 lines) |
+| Engine | Direct C++ port of `engine.py` (~150 lines) |
 | Mute | IR via `IRremoteESP8266` (`sendSamsung` etc.) or Samsung WebSocket via `ArduinoWebsockets` (wss, port 8002) |
 | Setup | Web page on the ESP32 shows a snapshot; click corners and box the logo |
 
@@ -50,5 +50,5 @@ Until it exists, an old iPhone can already be the camera: run an IP-camera app a
 | SmartThings | URLSession + OAuth (ASWebAuthenticationSession) |
 | Always on | iOS won't run the camera in the background. Run in the foreground with `isIdleTimerDisabled = true`, plugged in, on a stand. Guided Access keeps it locked to the app |
 
-The engine port is about 80 lines of Swift; match its behavior with the
+The engine port is about 150 lines of Swift; match its behavior with the
 same synthetic and labeled clips.

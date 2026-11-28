@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import platform
+import threading
 import time
 from pathlib import Path
 from typing import Iterator
@@ -85,22 +86,47 @@ class FrameSource:
             cap.release()
 
     def _live_frames(self):
+        """A grabber thread reads continuously and keeps only the newest frame,
+        so we never analyze a stale, buffered frame (OpenCV/MJPEG buffers can add
+        hundreds of ms). Timestamps are taken when the frame arrived."""
         period = 1.0 / self.fps
         backoff = 1.0
         while True:
+            latest: dict = {}
+            cond = threading.Condition()
+            stop = threading.Event()
+
+            def grab(cap):
+                while not stop.is_set():
+                    ok, frame = cap.read()
+                    t = time.monotonic()
+                    with cond:
+                        latest["item"] = (t, frame) if ok else None
+                        latest["seq"] = latest.get("seq", 0) + 1
+                        cond.notify_all()
+                    if not ok:
+                        return
+
             try:
                 cap = self.cap = self._open()
-                backoff = 1.0
-                next_t = time.monotonic()
+                th = threading.Thread(target=grab, args=(cap,), daemon=True)
+                th.start()
+                backoff, seen, next_t = 1.0, 0, 0.0
                 while True:
-                    ok, frame = cap.read()
-                    if not ok:
+                    with cond:
+                        cond.wait_for(lambda: latest.get("seq", 0) > seen, timeout=5)
+                        if latest.get("seq", 0) == seen:
+                            raise RuntimeError("no frames for 5s")
+                        seen = latest["seq"]
+                        item = latest["item"]
+                    if item is None:
                         raise RuntimeError("frame read failed")
-                    now = time.monotonic()
-                    if now >= next_t:
-                        next_t = now + period
-                        yield now, frame
+                    t, frame = item
+                    if t >= next_t:
+                        next_t = t + period * 0.9  # small slack so we don't skip a frame on jitter
+                        yield t, frame
             except RuntimeError as e:
+                stop.set()
                 if self.cap is not None:
                     self.cap.release()
                 if not self.reconnect:
@@ -108,6 +134,8 @@ class FrameSource:
                 log.warning("Source error (%s); reconnecting in %.0fs", e, backoff)
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 30)
+            finally:
+                stop.set()
 
     def read_one(self) -> np.ndarray:
         for _, frame in self.frames():

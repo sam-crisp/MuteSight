@@ -2,20 +2,22 @@ from __future__ import annotations
 
 from ..config import resolve_path
 from .base import Detector
-from .logo import LogoDetector
+from .logo import BadgeDetector, LogoDetector
 from .ocr import OCRDetector
 from .vision_llm import VisionLLMDetector
 
-__all__ = ["Detector", "LogoDetector", "OCRDetector", "VisionLLMDetector", "build_detectors"]
+__all__ = ["Detector", "LogoDetector", "BadgeDetector", "OCRDetector", "VisionLLMDetector", "build_detectors"]
 
 
 def build_detectors(cfg: dict) -> list[Detector]:
     d = cfg.get("detectors", {})
+    resolve = lambda p: resolve_path(cfg, p)  # noqa: E731
     out: list[Detector] = []
-    if d.get("logo", {}).get("enabled"):
-        det = LogoDetector.from_config(d["logo"], lambda p: resolve_path(cfg, p))
-        if det:
-            out.append(det)
+    for key, cls in (("badge", BadgeDetector), ("logo", LogoDetector)):
+        if d.get(key, {}).get("enabled"):
+            det = cls.from_config(d[key], resolve)
+            if det:
+                out.append(det)
     if d.get("ocr", {}).get("enabled"):
         det = OCRDetector.from_config(d["ocr"])
         if det:

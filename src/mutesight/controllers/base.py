@@ -15,6 +15,9 @@ class TVController(ABC):
     @abstractmethod
     def set_muted(self, muted: bool) -> None: ...
 
+    def warm_up(self) -> None:
+        """Open connections ahead of time so the first mute isn't slowed by a handshake."""
+
     def close(self) -> None:
         pass
 

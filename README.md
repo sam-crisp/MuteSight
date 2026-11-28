@@ -17,20 +17,43 @@ streaming apps, and sports, on any input, because it never touches HDMI.
 - **Private by default:** all detection runs locally. The optional vision-LLM detector can use a local Ollama model.
 - **Legal by design:** it looks at light coming off the screen. There's no HDMI capture and no DRM involved.
 
-> Status: **v0.1, early.** The core pipeline works and is tested on synthetic
+> Status: **v0.2, early.** The core pipeline works and is tested on synthetic
 > recordings. It needs real-world clips from real TVs; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## How it decides
 
-| Detector | Looks for | Good at | Default |
+| Detector | Looks for | Speed | Default |
 |---|---|---|---|
-| `logo` | network logo or score bug in a corner (template match on edges) | live TV, sports, cable/YouTube TV/Hulu Live | on |
-| `ocr` | "Ad 1 of 3", "Ad · 0:24", "will resume shortly" | ad-supported streaming apps | off |
-| `vision_llm` | asks Claude or a local Ollama model "is this an ad?" | tie-breaker when the others are unsure | off |
+| `badge` | the streaming app's "Ad" pill (you box it once) | every frame, ~1 ms, **instant mute** | off |
+| `logo` | network logo or score bug in a corner | every frame, ~1 ms | on |
+| `ocr` | "Ad 1 of 3 · 0:24": instant mute, and reads the countdown | background thread | off |
+| `vision_llm` | asks Claude or a local Ollama model "is this an ad?" | seconds; tie-breaker only | off |
 
-Votes are combined by a small [decision engine](src/mutesight/engine.py). It
-mutes after 1.5 s of steady ad evidence and unmutes after 0.5 s of program,
-so it errs toward letting you hear the show.
+The [decision engine](src/mutesight/engine.py) has fast paths that act on the same frame:
+
+- **"Ad" badge on screen → mute now.**
+- **Fade to black or black frame while a break is due → mute now** (predictive).
+  It learns how long program segments run between breaks; after 70% of the
+  typical segment, a break is "due". It tells a network fade-to-break (the logo
+  dims with the picture) from a scene fade (the logo stays bright on top).
+- **Logo clearly back → unmute now.**
+- **Last ad's countdown reaches 0:00 → unmute now**, even before the show's first frame.
+
+Everything else goes through hysteresis: 1.5 s of "no logo" to mute
+(0.2 s when a break is due), 0.3 s of program to unmute. When unsure it stays unmuted.
+
+### Measured latency (synthetic footage, 15 fps)
+
+| Situation | Mute | Unmute |
+|---|---|---|
+| Fade to break, break due | **267 ms into a 1 s fade** (before the ad starts) | 0 ms (first frame with the logo) |
+| Streaming "Ad" badge | **0 ms** (first frame showing it) | 333 ms (0 ms with OCR countdown) |
+| Hard cut to ads, cadence not learned yet | 1.5 s (0.2 s once a break is due) | 0 ms |
+| Processing per frame | p50 3.5 ms, p95 5 ms | |
+
+Real-world total = camera delay (≈30–60 ms webcam, 50–150 ms Wi-Fi camera)
++ one frame + ~4 ms + the TV command (Samsung local ≈ tens of ms; the
+connection is opened at startup). Run at 30 fps to halve the frame wait.
 
 ## Quick start (Windows laptop)
 
@@ -51,6 +74,10 @@ so it errs toward letting you hear the show.
    ```
    Press SPACE to freeze, click the TV's four corners, then drag a box around the logo or score bug.
    Repeat with `--add --keep-corners` on other channels or games to add more templates.
+   For streaming apps, run this **during an ad** and box just the word "Ad" (not the countdown):
+   ```powershell
+   mutesight calibrate --ad-badge
+   ```
 5. **Connect the TV:** edit `controller:` in `mutesight.yaml` (for Samsung: `type: samsung` and the TV's IP), then
    ```powershell
    mutesight test-tv           # accept the "Allow" prompt on the TV the first time
@@ -79,7 +106,8 @@ see [ARCHITECTURE.md](docs/ARCHITECTURE.md#adding-a-controller).
 
 - The TV should fill at least a third of the frame, and the logo corner must be visible.
 - Avoid reflections from windows and lamps. Calibrate at night and during the day if the room changes a lot.
-- 720p is plenty. MuteSight analyzes 5 frames a second at 960×540.
+- 720p is plenty. MuteSight analyzes 15 frames a second at 960×540 by default; 30 fps lowers latency.
+- **Lock the camera's exposure** if you can. Auto-exposure brightens a fading screen and delays fade detection.
 - An **old iPhone** works today as the camera: run any IP-camera app and set `source:` to its RTSP/MJPEG URL.
 - An **ESP32-CAM** (~$10) works the same way; see [firmware/esp32-cam](firmware/esp32-cam/README.md).
 
@@ -98,7 +126,8 @@ mutesight replay my_game.mp4 --labels my_game_labels.csv
 
 ## Roadmap
 
-- [x] Laptop app: logo, OCR and vision-LLM detectors; Samsung, SmartThings and IR control
+- [x] Laptop app: logo, ad-badge, OCR and vision-LLM detectors; Samsung, SmartThings and IR control
+- [x] Predictive muting: learned break cadence + fade/black detection; countdown-timed unmute
 - [ ] Auto-find the TV corners (no clicking)
 - [ ] Ad fingerprint library: recognize repeat ads instantly
 - [ ] Auto-learn logo templates while you watch

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mutesight"
-version = "0.1.0"
+version = "0.2.0"
 description = "Camera-based commercial detector that auto-mutes your TV. Watches the screen, never touches HDMI."
 readme = "README.md"
 license = { text = "MIT" }

@@ -16,15 +16,25 @@ class Verdict(str, Enum):
 class Vote:
     """One detector's opinion about one frame.
 
-    confidence is 0..1. Detectors that only ever find *positive* evidence
-    (e.g. OCR spotting "Ad 1 of 3") should return None when they see nothing,
-    rather than voting PROGRAM, because absence of ad text proves nothing.
+    confidence  0..1.
+    instant     definitive evidence (an "Ad" badge on screen, the network logo
+                clearly back): the engine switches on this frame, no waiting.
+    remaining_s an on-screen ad countdown ("Ad · 0:15"), measured at observed_at.
+    final       True if this is the last ad in the break ("Ad 2 of 2"), False if
+                more follow, None if unknown.
+
+    Detectors that only find *positive* evidence (OCR spotting ad text) return
+    None when they see nothing: absence of ad text proves nothing.
     """
 
     detector: str
     verdict: Verdict
     confidence: float
     detail: str = ""
+    instant: bool = False
+    remaining_s: float | None = None
+    final: bool | None = None
+    observed_at: float | None = None
 
 
 @dataclass
@@ -34,6 +44,8 @@ class Decision:
     changed: bool = False
     reason: str = ""
     votes: list[Vote] = field(default_factory=list)
+    transition: bool = False       # dark frame or fade-out in progress
+    due_in: float | None = None    # seconds until the next break is "due" (<=0: due now)
 
     @property
     def muted(self) -> bool:

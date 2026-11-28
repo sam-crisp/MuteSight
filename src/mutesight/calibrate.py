@@ -7,6 +7,9 @@
 Templates are saved as PNGs in templates/ next to the config file. Run again
 with --add on a different channel or game to add more templates; any match
 counts as "program".
+
+--ad-badge: run during an ad and box the streaming app's "Ad" label (just the
+word or pill, not the changing countdown). It becomes an instant-mute trigger.
 """
 
 from __future__ import annotations
@@ -74,11 +77,21 @@ def _pick_corners(frame: np.ndarray) -> list[list[float]]:
             raise SystemExit("Calibration cancelled")
 
 
-def save_regions(cfg: dict, screen: np.ndarray, rects, names: list[str], add: bool) -> list[dict]:
+def save_regions(cfg: dict, screen: np.ndarray, rects, names: list[str], add: bool,
+                 kind: str = "logo") -> list[dict]:
+    """kind='logo' (present during program) or 'badge' (present during ads)."""
     tdir = resolve_path(cfg, "templates")
     tdir.mkdir(parents=True, exist_ok=True)
-    logo_cfg = cfg["detectors"]["logo"]
-    regions = list(logo_cfg.get("regions") or []) if add else []
+    det_cfg = cfg["detectors"][kind]
+    regions = list(det_cfg.get("regions") or []) if add else []
+    if kind == "badge":
+        # Point OCR at the badge area too (padded), so it can read the countdown cheaply.
+        H, W = screen.shape[:2]
+        ocr_rects = list(cfg["detectors"]["ocr"].get("rects") or []) if add else []
+        for x, y, w, h in rects:
+            px, py = max(0, x - w), max(0, y - h // 2)
+            ocr_rects.append([int(px), int(py), int(min(W - px, w * 4)), int(min(H - py, h * 2))])
+        cfg["detectors"]["ocr"]["rects"] = ocr_rects
     for (x, y, w, h), name in zip(rects, names):
         crop = cv2.cvtColor(screen[y:y + h, x:x + w], cv2.COLOR_BGR2GRAY)
         tex = texture_score(crop)
@@ -89,13 +102,17 @@ def save_regions(cfg: dict, screen: np.ndarray, rects, names: list[str], add: bo
         regions = [r for r in regions if r.get("name") != name]
         regions.append({"name": name, "rect": [int(x), int(y), int(w), int(h)],
                         "template": f"templates/{fname}", "pad": 12})
-    logo_cfg["regions"] = regions
-    logo_cfg["enabled"] = True
+    det_cfg["regions"] = regions
+    det_cfg["enabled"] = True
     return regions
 
 
 def calibrate(cfg: dict, config_path: str, source_spec=None, image: str | None = None,
-              add: bool = False, keep_corners: bool = False) -> None:
+              add: bool = False, keep_corners: bool = False, ad_badge: bool = False) -> None:
+    kind = "badge" if ad_badge else "logo"
+    if ad_badge:
+        add = True           # never wipe existing setup; badges accumulate
+        keep_corners = True  # reuse TV corners if already calibrated
     if image:
         frame = cv2.imread(image)
         if frame is None:
@@ -113,18 +130,21 @@ def calibrate(cfg: dict, config_path: str, source_spec=None, image: str | None =
         cfg["screen"]["corners"] = _pick_corners(frame)
     screen = ScreenRectifier.from_config(cfg).warp(frame)
 
-    print("Drag a box around each logo / score bug. ENTER (or SPACE) after each box, ESC when finished.")
+    what = "the \"Ad\" label (not the countdown)" if ad_badge else "each logo / score bug"
+    print(f"Drag a box around {what}. ENTER (or SPACE) after each box, ESC when finished.")
     rects = cv2.selectROIs(WIN, screen, showCrosshair=False, fromCenter=False)
     rects = [tuple(int(v) for v in r) for r in np.array(rects).reshape(-1, 4) if r[2] > 4 and r[3] > 4]
     cv2.destroyAllWindows()
     if not rects:
         print("No regions selected; corners saved only.")
     names = []
+    existing = len(cfg["detectors"][kind].get("regions") or []) if add else 0
     for i, _ in enumerate(rects, 1):
-        default = f"logo{i}" if not add else f"logo_{len(cfg['detectors']['logo'].get('regions') or []) + i}"
+        default = f"{kind}{existing + i}"
         n = input(f"Name for region {i} [{default}]: ").strip() or default
         names.append("".join(c if c.isalnum() or c in "-_" else "_" for c in n))
-    save_regions(cfg, screen, rects, names, add)
-    cv2.imwrite(str(resolve_path(cfg, "calibration_screen.png")), screen)
+    save_regions(cfg, screen, rects, names, add, kind)
+    cv2.imwrite(str(resolve_path(cfg, f"calibration_{kind}.png")), screen)
     save_config(cfg, config_path)
-    print(f"Saved {config_path} with {len(cfg['detectors']['logo']['regions'])} region(s).")
+    print(f"Saved {config_path}: {len(cfg['detectors']['logo']['regions'])} logo, "
+          f"{len(cfg['detectors']['badge']['regions'])} badge template(s).")

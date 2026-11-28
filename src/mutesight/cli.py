@@ -24,7 +24,7 @@ def _setup_logging(verbose: bool) -> None:
 
 def cmd_calibrate(a, cfg):
     from .calibrate import calibrate
-    calibrate(cfg, a.config, a.source, a.image, a.add, a.keep_corners)
+    calibrate(cfg, a.config, a.source, a.image, a.add, a.keep_corners, a.ad_badge)
 
 
 def cmd_run(a, cfg):
@@ -50,8 +50,9 @@ def cmd_replay(a, cfg):
     for r in result.transitions:
         m, s = divmod(r.t, 60)
         print(f"  {int(m):3d}:{s:04.1f}  {'MUTE  ' if r.muted else 'UNMUTE'}  {r.reason}")
+    print("\n" + result.timing())
     if a.labels:
-        print("\n" + str(score(result.records, load_labels(a.labels))))
+        print(str(score(result.records, load_labels(a.labels))))
 
 
 def cmd_test_tv(a, cfg):
@@ -77,6 +78,8 @@ def main(argv=None) -> int:
     s.add_argument("--image", help="calibrate from a still image instead of the camera")
     s.add_argument("--add", action="store_true", help="add templates instead of replacing them")
     s.add_argument("--keep-corners", action="store_true", help="reuse saved TV corners")
+    s.add_argument("--ad-badge", action="store_true",
+                   help="during an ad: box the app's 'Ad' label for instant muting")
     s.set_defaults(func=cmd_calibrate)
 
     s = sub.add_parser("run", help="watch the TV and mute commercials")
@@ -101,8 +104,8 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
     _setup_logging(a.verbose)
     cfg = load_config(a.config)
-    if a.cmd == "run" and not cfg["detectors"]["logo"].get("regions") and not any(
-            cfg["detectors"][k].get("enabled") for k in ("ocr", "vision_llm")):
+    if a.cmd == "run" and not (cfg["detectors"]["logo"].get("regions") or cfg["detectors"]["badge"].get("regions")) \
+            and not any(cfg["detectors"][k].get("enabled") for k in ("ocr", "vision_llm")):
         print("No detectors configured yet. Run `mutesight calibrate` first.", file=sys.stderr)
         return 2
     a.func(a, cfg)

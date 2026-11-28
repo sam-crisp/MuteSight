@@ -42,19 +42,25 @@ class Score:
     ad_muted_pct: float          # higher is better
     program_seconds: float
     program_muted_pct: float     # lower is better (false mutes)
-    mean_mute_latency_s: float | None
+    mute_latency_ms: list[float]     # per break; negative = muted before the labeled start (predicted)
+    unmute_latency_ms: list[float]   # per break, after the labeled end
     missed_breaks: int
     breaks: int
 
+    @property
+    def mean_mute_latency_s(self) -> float | None:
+        return sum(self.mute_latency_ms) / len(self.mute_latency_ms) / 1000 if self.mute_latency_ms else None
+
     def __str__(self) -> str:
-        lat = f"{self.mean_mute_latency_s:.1f}s" if self.mean_mute_latency_s is not None else "n/a"
+        fmt = lambda xs: ", ".join(f"{x:+.0f}" for x in xs) or "n/a"  # noqa: E731
         return (f"Ads muted:        {self.ad_muted_pct:5.1f}% of {self.ad_seconds:.0f}s\n"
                 f"Program muted:    {self.program_muted_pct:5.1f}% of {self.program_seconds:.0f}s (false mutes)\n"
-                f"Mute latency:     {lat} average\n"
+                f"Mute latency:     {fmt(self.mute_latency_ms)} ms per break\n"
+                f"Unmute latency:   {fmt(self.unmute_latency_ms)} ms per break\n"
                 f"Breaks missed:    {self.missed_breaks} of {self.breaks}")
 
 
-def score(records: list[FrameRecord], labels: list[tuple[float, float]]) -> Score:
+def score(records: list[FrameRecord], labels: list[tuple[float, float]], lookback_s: float = 5.0) -> Score:
     def in_ad(t):
         return any(a <= t < b for a, b in labels)
 
@@ -67,12 +73,18 @@ def score(records: list[FrameRecord], labels: list[tuple[float, float]]) -> Scor
         else:
             prog += dt
             prog_m += dt if r.muted else 0
-    lats, missed = [], 0
+    mute_lat, unmute_lat, missed = [], [], 0
     for a, b in labels:
-        first = next((r.t for r in records if a <= r.t < b and r.muted), None)
-        if first is None:
+        # the mute transition that belongs to this break (may come slightly early if predicted)
+        start = next((r.t for r in records if r.changed and r.muted and a - lookback_s <= r.t < b), None)
+        if start is None and any(r.muted for r in records if a <= r.t < b):
+            start = a  # already muted going in
+        if start is None:
             missed += 1
-        else:
-            lats.append(first - a)
+            continue
+        mute_lat.append((start - a) * 1000)
+        end = next((r.t for r in records if r.t > start and r.changed and not r.muted), None)
+        if end is not None:
+            unmute_lat.append((end - b) * 1000)
     return Score(ad, 100 * ad_m / ad if ad else 0.0, prog, 100 * prog_m / prog if prog else 0.0,
-                 sum(lats) / len(lats) if lats else None, missed, len(labels))
+                 mute_lat, unmute_lat, missed, len(labels))

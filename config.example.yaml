@@ -4,33 +4,58 @@
 #   ESP32-CAM (CameraWebServer sketch): http://192.168.1.50:81/stream
 #   iPhone running an IP-camera app:     rtsp://192.168.1.60:8554/live  (URL varies by app)
 source: 0
-fps: 5                      # frames analyzed per second; 3-5 is plenty
+fps: 15                     # frames analyzed per second. Each frame costs ~4 ms, so 15-30 is fine.
+                            # Higher fps = lower latency (one frame at 15 fps = 67 ms).
 
 screen:
   width: 960                # everything is analyzed on a flattened 960x540 image
   height: 540
   corners: null             # TV corners in camera pixels; set by `mutesight calibrate`
 
-dark_threshold: 18          # mean brightness below this = black frame (ignored)
-
 engine:
-  mute_after_s: 1.5         # continuous ad evidence needed before muting
-  unmute_after_s: 0.5       # program evidence needed before unmuting (keep this short)
+  # Fast paths switch on the same frame: "Ad" badge -> mute; logo clearly back -> unmute;
+  # fade/black while a break is due -> mute; last ad's countdown hits 0 -> unmute.
+  mute_after_s: 1.5         # slow path: steady "no logo" needed before muting...
+  predicted_mute_after_s: 0.2   # ...or only this long when a break is due
+  unmute_after_s: 0.3       # program evidence needed before unmuting
   max_mute_s: 300           # safety valve: never stay muted longer than this
   cooldown_after_forced_unmute_s: 60
   decisive_confidence: 0.8  # cheap detectors this sure => skip the vision LLM
 
+  # Fades and black frames
+  black_policy: predict     # predict: mute on fade/black only when a break is due | always | never
+  dark_threshold: 18        # mean brightness below this = black frame
+  fade_min_frames: 4        # a fade = brightness falling this many frames in a row...
+  fade_min_drop: 0.15       # ...by at least 15% (catches a 1 s fade ~270 ms in at 15 fps)
+  fade_drop: 0.35           # or: 35% below the recent peak...
+  fade_floor: 70            # ...and darker than this
+  fade_window_s: 0.8
+  preempt_block_confidence: 0.85  # logo still solid during a fade = scene fade, don't mute
+  countdown_lead_s: 0.1     # unmute this early when the final ad's countdown ends
+
+  # Break cadence model: learns how long program segments run between breaks
+  prior_segment_s: 360      # guess before anything is learned (6 min)
+  due_fraction: 0.7         # a break is "due" after 70% of the typical segment
+  min_segment_s: 60         # never "due" sooner than this after a break
+  min_break_s: 15           # mutes shorter than this are false alarms, not learned
+
 detectors:
+  badge:                    # streaming "Ad" pill, matched every frame. Instant mute.
+    enabled: false          # set up with: mutesight calibrate --ad-badge (during an ad)
+    threshold: 0.6
+    mode: edges
+    regions: []
+
   logo:                     # network logo / score bug presence. Main detector.
     enabled: true
     threshold: 0.55         # raise if ads get mistaken for program, lower if program gets muted
     mode: edges             # edges (robust to see-through logos) or gray
     regions: []             # filled by calibrate: {name, rect: [x,y,w,h], template, pad}
 
-  ocr:                      # reads "Ad 1 of 3" / "Ad 0:24" badges in streaming apps
-    enabled: false          # pip install "mutesight[ocr]"
-    interval_s: 1.0
-    rects: []               # optional [x,y,w,h] crops (faster); empty = whole screen
+  ocr:                      # reads "Ad 1 of 3 · 0:24": instant mute + countdown for exact unmute
+    enabled: false          # pip install "mutesight[ocr]". Runs on its own thread.
+    interval_s: 0.25
+    rects: []               # crops to read (calibrate --ad-badge fills this). Empty = whole screen (slow)
     patterns: null          # regex list; null = built-in defaults
 
   vision_llm:               # asks a vision model "is this an ad?" when the above are unsure
