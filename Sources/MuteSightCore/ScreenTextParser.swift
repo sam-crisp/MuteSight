@@ -41,9 +41,11 @@ public enum ScreenTextParser {
     /// How close to an edge (normalized) a badge must sit to count as a corner badge.
     public static let cornerMargin = 0.28
 
-    public static func parse(_ items: [TextItem]) -> TextCues {
+    /// - Parameter badgeHint: where an "Ad" badge was seen recently. A bare countdown ("2:13") at that spot counts as
+    ///   the badge, because OCR sometimes drops the small "Ad" word next to the timer.
+    public static func parse(_ items: [TextItem], badgeHint: NormRect? = nil) -> TextCues {
         var cues = TextCues()
-        cues.adBadge = findAdBadge(items)
+        cues.adBadge = findAdBadge(items) ?? badgeHint.flatMap { findBareCountdown(items, near: $0) }
 
         let allText = items.map { $0.text.lowercased() }.joined(separator: " \u{2022} ")
         cues.previewMatches = matches(in: allText, patterns: previewPatterns)
@@ -86,6 +88,16 @@ public enum ScreenTextParser {
                 badge.position = (i, n)
             }
             return badge
+        }
+        return nil
+    }
+
+    /// A countdown alone, sitting where the badge was.
+    static func findBareCountdown(_ items: [TextItem], near hint: NormRect) -> AdBadge? {
+        for item in items where isInCorner(item.box) {
+            guard abs(item.box.midX - hint.midX) < 0.1, abs(item.box.midY - hint.midY) < 0.06,
+                  let seconds = countdownSeconds(item.text) else { continue }
+            return AdBadge(text: item.text, remainingSeconds: seconds, position: nil, box: item.box)
         }
         return nil
     }

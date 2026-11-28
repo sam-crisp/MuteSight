@@ -44,6 +44,16 @@ final class ScreenTextParserTests: XCTestCase {
         XCTAssertNil(cues.adBadge, "a game clock alone is not an ad badge")
     }
 
+    func testBareCountdownCountsOnlyWhereTheBadgeWas() {
+        // Sam's clip at 1:31: OCR read "M 2:15" with no "Ad" word, in the badge's spot.
+        let badgeSpot = NormRect(x: 0.88, y: 0.05, width: 0.06, height: 0.03)
+        let bare = [item("M 2:15", x: 0.885, y: 0.052)]
+        XCTAssertNil(ScreenTextParser.parse(bare).adBadge, "without a hint a bare timer is not a badge")
+        XCTAssertEqual(ScreenTextParser.parse(bare, badgeHint: badgeSpot).adBadge?.remainingSeconds, 135)
+        let elsewhere = [item("2:15", x: 0.05, y: 0.9)]
+        XCTAssertNil(ScreenTextParser.parse(elsewhere, badgeHint: badgeSpot).adBadge, "a timer in another corner is not the badge")
+    }
+
     func testPreviewWords() {
         let cues = ScreenTextParser.parse([item("ONLY IN THEATERS", x: 0.3, y: 0.8, w: 0.4), item("RATED PG-13", x: 0.4, y: 0.9)])
         XCTAssertGreaterThanOrEqual(cues.previewScore, 1)
@@ -108,6 +118,47 @@ final class StatusEngineTests: XCTestCase {
         XCTAssertEqual(snap.dot(.ad).level, .on)
         XCTAssertEqual(snap.adSecondsRemaining, 150)
         XCTAssertLessThan(snap.contentLikelihood, 0.1)
+    }
+
+    /// Content with logo and score bar, then an ad with an "Ad 2:30" badge (logo and bar gone). Returns the engine at t = 20 s.
+    private func engineInAdBreak() -> StatusEngine {
+        let engine = StatusEngine()
+        for i in 0..<40 { _ = engine.ingest(FrameSignals(time: Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9)) }
+        let badge = TextItem(text: "Ad 2:30", box: NormRect(x: 0.88, y: 0.05, width: 0.06, height: 0.03))
+        for i in 0..<40 {
+            let t = 10 + Double(i) * 0.25
+            _ = engine.ingest(FrameSignals(time: t, text: i % 4 == 0 ? [badge] : nil, logoScore: 0.1, scoreBarScore: 0.1))
+        }
+        return engine
+    }
+
+    func testCountdownHoldsAdThroughEndCard() {
+        // Sam's clip at 1:41: the badge disappears under an advertiser's end card and the corner logo score bounces.
+        let engine = engineInAdBreak()
+        var snap: StatusSnapshot!
+        for i in 0..<24 {
+            let t = 20 + Double(i) * 0.25
+            snap = engine.ingest(FrameSignals(time: t, text: i % 4 == 0 ? [] : nil, logoScore: 0.89, scoreBarScore: 0.1))
+            XCTAssertEqual(snap.phase, .ad, "still ad at \(t)s: the countdown has about 2 minutes left")
+        }
+        XCTAssertNotNil(snap.adSecondsRemaining)
+    }
+
+    func testShowReturningEndsTheHoldEarly() {
+        let engine = engineInAdBreak()
+        var snap: StatusSnapshot!
+        for i in 0..<24 { snap = engine.ingest(FrameSignals(time: 20 + Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9)) }
+        XCTAssertEqual(snap.phase, .content, "logo and score bar back means the show is back")
+    }
+
+    func testHoldEndsWhenCountdownRunsOut() {
+        let engine = StatusEngine()
+        let badge = TextItem(text: "Ad 0:05", box: NormRect(x: 0.88, y: 0.05, width: 0.06, height: 0.03))
+        _ = engine.ingest(FrameSignals(time: 0, text: [badge]))
+        XCTAssertEqual(engine.ingest(FrameSignals(time: 4)).phase, .ad)
+        var snap: StatusSnapshot!
+        for i in 0..<20 { snap = engine.ingest(FrameSignals(time: 8 + Double(i) * 0.25)) }
+        XCTAssertNotEqual(snap.phase, .ad, "no evidence left after the countdown and grace")
     }
 
     func testLogoLossAloneTakesAMoment() {
