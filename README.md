@@ -140,3 +140,10 @@ See [docs/PORTING.md](docs/PORTING.md) for the ESP32 and iOS plans.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Try it on an iPhone (no install)
+
+Open **https://sam-crisp.github.io/MuteSight/** in Safari, prop the phone up facing the TV,
+and follow the three steps. This browser demo only *shows* when it would mute
+(a big LIVE / MUTED light and a log). It doesn't control the TV.
+The detection code is a JavaScript port of the Python engine (`docs/mutesight-core.js`).

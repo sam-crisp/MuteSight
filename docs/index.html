@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0e1116">
+<title>MuteSight</title>
+<style>
+/* VOICE: a TV-room tool, calm and dark so it doesn't glare next to the set.
+   IDEA: a broadcast control-room tally light: one huge LIVE / MUTED lamp.
+   PICTURE: the camera view with the TV outlined, plus the flattened screen the detector sees.
+   COLOUR and TYPE: near-black, tally green #19c37d and tally red #ff3b30; Inter Tight + Inter.
+   LAYOUT: one column on a phone: lamp, camera, steps, log. */
+:root{--bg:#0e1116;--panel:#171b22;--line:#262c36;--ink:#e9edf2;--dim:#8b95a3;--live:#19c37d;--mute:#ff3b30;--warn:#f5b72f}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,-apple-system,sans-serif;-webkit-text-size-adjust:100%}
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) calc(env(safe-area-inset-bottom) + 24px) env(safe-area-inset-left)}
+main{max-width:720px;margin:0 auto;padding:12px 14px}
+h1{font:600 22px/1.1 "Inter Tight",Inter,system-ui,sans-serif;margin:6px 0 12px;display:flex;justify-content:space-between;align-items:center}
+h1 small{font:500 13px Inter,system-ui;color:var(--dim)}
+.lamp{border-radius:18px;padding:18px 18px 14px;background:var(--panel);border:1px solid var(--line);transition:background .12s,border-color .12s}
+.lamp .big{font:700 clamp(40px,13vw,72px)/1 "Inter Tight",Inter,system-ui;letter-spacing:-.02em}
+.lamp .sub{color:var(--dim);font-size:14px;margin-top:6px;overflow-wrap:anywhere}
+.lamp.live{background:#0f2a1f;border-color:var(--live)}.lamp.live .big{color:var(--live)}
+.lamp.muted{background:#3a1210;border-color:var(--mute)}.lamp.muted .big{color:var(--mute)}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:12px}
+.stats div{background:#0c0f14;border-radius:10px;padding:6px 8px}
+.stats b{display:block;font:600 17px "Inter Tight",Inter,system-ui;font-variant-numeric:tabular-nums;white-space:nowrap}
+.stats span{font-size:12px;color:var(--dim)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px;margin-top:12px}
+.card h2{font:600 16px "Inter Tight",Inter,system-ui;margin:0 0 8px}
+.card p{margin:0 0 10px;color:var(--dim);font-size:14px}
+.stage{position:relative;border-radius:12px;overflow:hidden;background:#000;touch-action:none}
+.stage video,.stage canvas{display:block;width:100%;height:auto}
+.stage canvas.ov{position:absolute;inset:0;height:100%}
+#flat{width:100%;height:auto;border-radius:10px;background:#000;touch-action:none;display:block}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+button,select,input{font:inherit;font-size:16px;color:var(--ink);background:#222833;border:1px solid #333b48;border-radius:12px;min-height:44px;padding:8px 14px}
+button{font-weight:600}
+button.primary{background:var(--live);color:#04140c;border-color:var(--live)}
+button.danger{background:transparent;color:#ff8a80;border-color:#5a2a28}
+button:disabled{opacity:.4}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #5aa9ff;outline-offset:2px}
+.hint{font-size:14px;color:var(--warn);min-height:1.5em;margin-top:8px}
+.tpls{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.tpl{display:flex;align-items:center;gap:8px;background:#0c0f14;border-radius:10px;padding:6px 8px;font-size:14px}
+.tpl canvas{height:28px;width:auto;border-radius:4px;image-rendering:pixelated}
+.tpl .k{font-size:12px;padding:1px 6px;border-radius:6px;background:#26402f;color:#9ff0c6}
+.tpl .k.ad{background:#4a2220;color:#ffb3ad}
+.tpl button{min-height:32px;padding:2px 10px;font-size:14px}
+label{display:grid;gap:4px;font-size:14px;color:var(--dim)}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.log{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;max-height:260px;overflow:auto;background:#0c0f14;border-radius:10px;padding:8px 10px;margin:0}
+.log .m{color:#ff8a80}.log .u{color:#7fe3b4}
+.hidden{display:none!important}
+@media(max-width:420px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(prefers-reduced-motion:reduce){.lamp{transition:none}}
+</style>
+</head>
+<body>
+<main>
+  <h1>MuteSight <small>display-only demo · no TV control</small></h1>
+
+  <section class="lamp" id="lamp" aria-live="polite">
+    <div class="big" id="lampText">READY</div>
+    <div class="sub" id="lampSub">Start the camera, outline the TV, box the logo, then watch.</div>
+    <div class="stats">
+      <div><b id="sFps">–</b><span>fps</span></div>
+      <div><b id="sMs">–</b><span>ms / frame</span></div>
+      <div><b id="sLuma">–</b><span>brightness</span></div>
+      <div><b id="sDue">–</b><span>break due</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>1 · Camera</h2>
+    <p>Prop the phone up facing the TV, plugged in. The screen stays awake while this runs.</p>
+    <div class="stage" id="stage">
+      <video id="video" playsinline muted autoplay></video>
+      <canvas class="ov" id="ov"></canvas>
+    </div>
+    <div class="row">
+      <button class="primary" id="btnCam">Start camera</button>
+      <button id="btnCorners" disabled>Outline the TV</button>
+    </div>
+    <div class="hint" id="camHint"></div>
+  </section>
+
+  <section class="card">
+    <h2>2 · What to look for</h2>
+    <p><b>During the show</b>, box the network logo or score bug. <b>During a streaming ad</b>, box just the word “Ad”, not the countdown. Drag on the flattened screen below.</p>
+    <canvas id="flat" width="480" height="270"></canvas>
+    <div class="row">
+      <button id="btnLogo" disabled>Save box as logo</button>
+      <button id="btnBadge" disabled>Save box as “Ad” badge</button>
+    </div>
+    <div class="tpls" id="tpls"></div>
+    <div class="hint" id="boxHint"></div>
+  </section>
+
+  <section class="card">
+    <h2>3 · Watch</h2>
+    <div class="row">
+      <button class="primary" id="btnWatch" disabled>Start watching</button>
+      <button id="btnStop" disabled>Stop</button>
+    </div>
+    <div class="grid2" style="margin-top:12px">
+      <label>Frame rate
+        <select id="optFps"><option value="15">15 fps</option><option value="30">30 fps</option></select></label>
+      <label>Breaks roughly every
+        <select id="optSeg"><option value="240">4 min</option><option value="360">6 min</option><option value="480">8 min</option><option value="720">12 min</option></select></label>
+      <label>Mute on fade to black
+        <select id="optBlack"><option value="predict">when a break is due</option><option value="always">always</option><option value="never">never</option></select></label>
+      <label>Black screen below
+        <input id="optDark" type="number" inputmode="numeric" min="0" max="120" step="1"></label>
+    </div>
+    <p style="margin-top:10px">Tip: point the camera at the TV while it shows black and set “Black screen below” a little above the brightness reading.</p>
+  </section>
+
+  <section class="card">
+    <h2>Log</h2>
+    <pre class="log" id="log"></pre>
+    <div class="row"><button id="btnCopy">Copy log</button><button class="danger" id="btnReset">Reset setup</button></div>
+  </section>
+</main>
+
+<script src="mutesight-core.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const M = window.MuteSight;
+const video = $('video'), ov = $('ov'), flat = $('flat');
+const grab = document.createElement('canvas');
+const gctx = grab.getContext('2d', { willReadFrequently: true });
+const KEY = 'mutesight.web.v1';
+
+let S = load() || { corners: null, camW: 0, camH: 0, regions: [], opts: { fps: 15, seg: 360, black: 'predict', dark: 18 } };
+let stream = null, sampler = null, mode = 'idle', tapPts = [], drag = null, box = null;
+let watching = false, engine = null, dets = [], lastProc = 0, frameTimes = [], wake = null, lastFlat = 0;
+const logLines = [];
+
+function load() { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } }
+function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} }
+const b64 = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const clock = () => new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+
+function log(msg, cls = '') {
+  logLines.unshift({ t: clock(), msg, cls });
+  if (logLines.length > 200) logLines.pop();
+  const el = $('log'); el.textContent = '';
+  for (const l of logLines.slice(0, 80)) {
+    const s = document.createElement('div'); if (l.cls) s.className = l.cls;
+    s.textContent = `${l.t}  ${l.msg}`; el.appendChild(s);
+  }
+}
+
+// ---------------------------------------------------------------- camera
+$('btnCam').onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
+      facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    video.srcObject = stream; await video.play();
+    await new Promise(r => video.videoWidth ? r() : video.onloadedmetadata = r);
+    grab.width = video.videoWidth; grab.height = video.videoHeight;
+    if (S.corners && (S.camW !== grab.width || S.camH !== grab.height)) {
+      const sx = grab.width / S.camW, sy = grab.height / S.camH;
+      S.corners = S.corners.map(([x, y]) => [x * sx, y * sy]); S.camW = grab.width; S.camH = grab.height; save();
+    }
+    $('btnCam').textContent = 'Camera on'; $('btnCam').disabled = true; $('btnCorners').disabled = false;
+    $('camHint').textContent = S.corners ? 'Using the saved TV outline. Redo it if the phone moved.' : 'Tap “Outline the TV”.';
+    if (S.corners) setCorners(S.corners);
+    log(`camera ${grab.width}×${grab.height}`);
+    requestWake(); loop();
+  } catch (e) {
+    $('camHint').textContent = location.protocol !== 'https:' ? 'The camera needs an https:// page.' : `Camera blocked: ${e.message}. Allow camera access for this site in Settings › Safari.`;
+  }
+};
+
+async function requestWake() {
+  try { wake = await navigator.wakeLock?.request('screen'); } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && stream) requestWake(); });
+
+// ---------------------------------------------------------------- corners
+const NAMES = ['top-left', 'top-right', 'bottom-right', 'bottom-left'];
+$('btnCorners').onclick = () => { mode = 'corners'; tapPts = []; $('camHint').textContent = `Tap the TV's ${NAMES[0]} corner.`; };
+function videoPoint(ev) {
+  const r = ov.getBoundingClientRect();
+  return [(ev.clientX - r.left) * grab.width / r.width, (ev.clientY - r.top) * grab.height / r.height];
+}
+ov.addEventListener('pointerdown', ev => {
+  if (mode !== 'corners') return;
+  tapPts.push(videoPoint(ev));
+  if (tapPts.length < 4) { $('camHint').textContent = `Now the ${NAMES[tapPts.length]} corner.`; return; }
+  try { setCorners(tapPts); S.corners = tapPts; S.camW = grab.width; S.camH = grab.height; save(); mode = 'idle';
+    $('camHint').textContent = 'TV outlined. The flattened screen is below.'; log('TV outlined');
+  } catch { tapPts = []; $('camHint').textContent = 'Those corners don’t make a shape. Start again at top-left.'; }
+});
+function setCorners(c) { sampler = new M.CameraSampler(c); ['btnLogo', 'btnBadge'].forEach(id => $(id).disabled = false); refreshButtons(); }
+
+function drawOverlay() {
+  ov.width = grab.width; ov.height = grab.height;
+  const c = ov.getContext('2d'); c.clearRect(0, 0, ov.width, ov.height);
+  const pts = mode === 'corners' ? tapPts : (S.corners || []);
+  const col = watching ? (engine?.state === 'ad' ? '#ff3b30' : '#19c37d') : '#5aa9ff';
+  c.lineWidth = Math.max(3, grab.width / 300); c.strokeStyle = col; c.fillStyle = col;
+  c.beginPath(); pts.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); if (pts.length === 4) c.closePath(); c.stroke();
+  for (const [x, y] of pts) { c.beginPath(); c.arc(x, y, c.lineWidth * 2.5, 0, 7); c.fill(); }
+}
+
+// ---------------------------------------------------------------- flattened screen + boxing
+function drawFlat() {
+  const c = flat.getContext('2d');
+  if (!sampler) { c.fillStyle = '#000'; c.fillRect(0, 0, 480, 270); return; }
+  const img = c.createImageData(480, 270), d = img.data;
+  const full = flatGray();
+  for (let y = 0; y < 270; y++) for (let x = 0; x < 480; x++) {
+    const v = full[(y * 2) * 960 + x * 2], j = (y * 480 + x) * 4; d[j] = d[j + 1] = d[j + 2] = v; d[j + 3] = 255;
+  }
+  c.putImageData(img, 0, 0);
+  c.lineWidth = 2;
+  for (const r of S.regions) { c.strokeStyle = r.kind === 'badge' ? '#ff8a80' : '#7fe3b4'; c.strokeRect(r.rect[0] / 2, r.rect[1] / 2, r.rect[2] / 2, r.rect[3] / 2); }
+  if (box) { c.strokeStyle = '#f5b72f'; c.setLineDash([6, 4]); c.strokeRect(box[0] / 2, box[1] / 2, box[2] / 2, box[3] / 2); c.setLineDash([]); }
+}
+let flatCache = null;
+function flatGray() { return flatCache || (flatCache = sampler.grayRect(0, 0, 960, 540)); }
+function flatPoint(ev) { const r = flat.getBoundingClientRect(); return [(ev.clientX - r.left) * 960 / r.width, (ev.clientY - r.top) * 540 / r.height]; }
+flat.addEventListener('pointerdown', ev => { if (!sampler) return; flat.setPointerCapture(ev.pointerId); drag = flatPoint(ev); box = null; });
+flat.addEventListener('pointermove', ev => {
+  if (!drag) return; const [x, y] = flatPoint(ev);
+  box = [Math.round(Math.min(x, drag[0])), Math.round(Math.min(y, drag[1])), Math.round(Math.abs(x - drag[0])), Math.round(Math.abs(y - drag[1]))];
+});
+flat.addEventListener('pointerup', () => {
+  drag = null;
+  if (box && (box[2] < 12 || box[3] < 8)) box = null;
+  $('boxHint').textContent = box ? 'Now save it as a logo (show is on) or an “Ad” badge (ad is on).' : '';
+});
+function saveBox(kind) {
+  if (!box) { $('boxHint').textContent = 'Drag a box on the flattened screen first.'; return; }
+  const [x, y, w, h] = [Math.max(0, box[0]), Math.max(0, box[1]), Math.min(box[2], 960 - box[0]), Math.min(box[3], 540 - box[1])];
+  const tpl = sampler.grayRect(x, y, w, h);
+  let mean = 0, v = 0; for (const p of tpl) mean += p; mean /= tpl.length; for (const p of tpl) v += (p - mean) ** 2; v /= tpl.length;
+  const n = S.regions.filter(r => r.kind === kind).length + 1;
+  S.regions.push({ kind, name: `${kind}${n}`, rect: [x, y, w, h], tpl: b64(tpl) });
+  save(); box = null; renderTpls(); refreshButtons();
+  $('boxHint').textContent = v < 150 ? 'Saved, but that box looks very plain. A tighter box around the shape works better.' : 'Saved.';
+  log(`saved ${kind} box ${w}×${h}`);
+  if (watching) buildDetectors();
+}
+$('btnLogo').onclick = () => saveBox('logo');
+$('btnBadge').onclick = () => saveBox('badge');
+
+function renderTpls() {
+  const el = $('tpls'); el.textContent = '';
+  S.regions.forEach((r, i) => {
+    const row = document.createElement('div'); row.className = 'tpl';
+    const cv = document.createElement('canvas'); cv.width = r.rect[2]; cv.height = r.rect[3];
+    const g = unb64(r.tpl), img = cv.getContext('2d').createImageData(cv.width, cv.height);
+    g.forEach((v, j) => { img.data[j * 4] = img.data[j * 4 + 1] = img.data[j * 4 + 2] = v; img.data[j * 4 + 3] = 255; });
+    cv.getContext('2d').putImageData(img, 0, 0);
+    const k = document.createElement('span'); k.className = 'k' + (r.kind === 'badge' ? ' ad' : ''); k.textContent = r.kind === 'badge' ? 'Ad badge' : 'logo';
+    const del = document.createElement('button'); del.textContent = 'Remove';
+    del.onclick = () => { S.regions.splice(i, 1); save(); renderTpls(); refreshButtons(); if (watching) buildDetectors(); };
+    row.append(cv, k, del); el.appendChild(row);
+  });
+}
+
+// ---------------------------------------------------------------- watching
+function buildDetectors() {
+  const mk = kind => S.regions.filter(r => r.kind === kind).map(r => ({ name: r.name, rect: r.rect, tpl: unb64(r.tpl) }));
+  dets = [];
+  const b = mk('badge'), l = mk('logo');
+  if (b.length) dets.push(new M.BadgeDetector(b));
+  if (l.length) dets.push(new M.LogoDetector(l));
+}
+function engineCfg() { return { prior_segment_s: +S.opts.seg, black_policy: S.opts.black, dark_threshold: +S.opts.dark }; }
+$('btnWatch').onclick = () => {
+  buildDetectors(); engine = new M.DecisionEngine(engineCfg()); watching = true; frameTimes = [];
+  refreshButtons(); setLamp('program', 'Watching. Unmuted.'); log('watching started'); requestWake();
+};
+$('btnStop').onclick = () => { watching = false; refreshButtons(); setLamp(null, 'Stopped.'); log('stopped'); };
+function refreshButtons() {
+  $('btnWatch').disabled = !(sampler && S.regions.length) || watching;
+  $('btnStop').disabled = !watching;
+}
+function setLamp(state, sub) {
+  const l = $('lamp'); l.className = 'lamp' + (state === 'ad' ? ' muted' : state === 'program' ? ' live' : '');
+  $('lampText').textContent = state === 'ad' ? 'MUTED' : state === 'program' ? 'LIVE' : 'READY';
+  if (sub !== undefined) $('lampSub').textContent = sub;
+}
+
+for (const [id, key] of [['optFps', 'fps'], ['optSeg', 'seg'], ['optBlack', 'black'], ['optDark', 'dark']]) {
+  $(id).value = S.opts[key];
+  $(id).onchange = () => { S.opts[key] = $(id).type === 'number' || key !== 'black' ? +$(id).value : $(id).value; save();
+    if (engine) Object.assign(engine.cfg, engineCfg()); };
+}
+
+function loop() {
+  const tick = () => {
+    if (!stream) return;
+    const now = performance.now() / 1000, period = 1 / (+S.opts.fps || 15);
+    if (now - lastProc >= period * 0.9 && video.readyState >= 2) {
+      lastProc = now;
+      const t0 = performance.now();
+      gctx.drawImage(video, 0, 0, grab.width, grab.height);
+      if (sampler) {
+        sampler.setFrame(gctx.getImageData(0, 0, grab.width, grab.height));
+        flatCache = null;
+        if (watching && dets.length) step(now, t0);
+        if (!watching || now - lastFlat > 0.5) { drawFlat(); lastFlat = now; }
+      }
+      drawOverlay();
+    }
+    video.requestVideoFrameCallback ? video.requestVideoFrameCallback(tick) : requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+function step(now, t0) {
+  const votes = dets.map(d => d.analyze(sampler));
+  const luma = sampler.luma();
+  const d = engine.update(votes, now, luma);
+  const ms = performance.now() - t0;
+  frameTimes.push([now, ms]); while (frameTimes.length && now - frameTimes[0][0] > 2) frameTimes.shift();
+  $('sFps').textContent = (frameTimes.length / Math.max(0.5, now - frameTimes[0][0])).toFixed(0);
+  $('sMs').textContent = (frameTimes.reduce((a, b) => a + b[1], 0) / frameTimes.length).toFixed(1);
+  $('sLuma').textContent = luma.toFixed(0);
+  $('sDue').textContent = d.dueIn <= 0 ? 'now' : `${Math.ceil(d.dueIn / 60)} min`;
+  const top = votes.slice().sort((a, b) => b.confidence - a.confidence)[0];
+  if (d.changed) {
+    setLamp(d.state, `${d.state === 'ad' ? 'Would mute' : 'Would unmute'}: ${d.reason}`);
+    log(`${d.state === 'ad' ? 'WOULD MUTE  ' : 'would unmute'}  ${d.reason}  (${ms.toFixed(1)} ms)`, d.state === 'ad' ? 'm' : 'u');
+  } else if (top) {
+    $('lampSub').textContent = `${d.state === 'ad' ? 'Muted' : 'Unmuted'} · sees ${d.evidence}${d.transition ? ' (fade/black)' : ''} · ${top.detector}: ${top.detail}`;
+  }
+}
+
+$('btnCopy').onclick = async () => {
+  const txt = logLines.map(l => `${l.t}  ${l.msg}`).join('\n');
+  try { await navigator.clipboard.writeText(txt); $('btnCopy').textContent = 'Copied'; setTimeout(() => $('btnCopy').textContent = 'Copy log', 1500); } catch {}
+};
+$('btnReset').onclick = () => {
+  if ($('btnReset').dataset.armed !== '1') { $('btnReset').dataset.armed = '1'; $('btnReset').textContent = 'Tap again to reset'; return; }
+  S = { corners: null, camW: 0, camH: 0, regions: [], opts: S.opts }; save();
+  sampler = null; watching = false; box = null; renderTpls(); refreshButtons(); setLamp(null, 'Setup cleared.');
+  $('btnReset').dataset.armed = ''; $('btnReset').textContent = 'Reset setup'; log('setup reset');
+};
+
+renderTpls(); drawFlat(); refreshButtons();
+if (!window.isSecureContext) $('camHint').textContent = 'Open this page over https:// so Safari allows the camera.';
+}
+</script>
+</body>
+</html>
