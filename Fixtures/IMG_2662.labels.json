@@ -1,0 +1,9 @@
+{
+  "clip": "IMG_2662.MOV (Sam's TV, 2026-11-28): ESPN2 college football on a streaming service, then an ad break",
+  "tolerance": 2.5,
+  "warmup": 8,
+  "segments": [
+    { "start": 0.0, "end": 73.8, "label": "content" },
+    { "start": 73.8, "end": 107.2, "label": "ad" }
+  ]
+}

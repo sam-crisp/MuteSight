@@ -1,18 +1,9 @@
-__pycache__/
-*.egg-info/
-.venv/
-.pytest_cache/
-build/
-dist/
-
-# local config and secrets
-mutesight.yaml
-samsung-token.txt
-smartthings-oauth.json
-templates/
-calibration_screen.png
-*.csv
-!**/labels*.csv
-
-# generated demo
-demo/
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.MOV
+*.mov
+*.mp4
