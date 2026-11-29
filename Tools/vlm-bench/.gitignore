@@ -1,0 +1,4 @@
+.venv/
+frames/
+__pycache__/
+results/*.log
