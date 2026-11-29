@@ -50,7 +50,8 @@ public struct GrayImage: Sendable {
 ///
 /// How it works: for every pixel in the watched regions it keeps a slow running average of edge strength. Moving
 /// content averages out; a static overlay keeps strong edges in the same place. Those pixels become the overlay's
-/// "mask". Presence = the share of mask pixels that still show an edge now.
+/// "mask". Presence = the share of mask pixels that still show an edge now, minus the share of the region's other
+/// pixels that do (so a busy picture, like an ad full of texture, doesn't read as the logo being there).
 ///
 /// It only keeps learning while the overlay is present (or during warm-up), so a long ad break doesn't erase it.
 public final class OverlayDetector {
@@ -137,21 +138,36 @@ public final class OverlayDetector {
             let w = b.x1 - b.x0
             guard w > 0, b.y1 > b.y0 else { continue }
 
-            // Presence against the current mask.
+            // Presence against the current mask, corrected for how busy the rest of the region is.
             var maskCount = 0
             var hits = 0
+            var maskSum: Float = 0
             for y in b.y0..<b.y1 {
                 for x in b.x0..<b.x1 {
                     let a = average[i][(y - b.y0) * w + (x - b.x0)]
                     guard a > config.maskThreshold else { continue }
                     maskCount += 1
+                    maskSum += a
                     if edges[y * image.width + x] > a * 0.5 { hits += 1 }
+                }
+            }
+            var backgroundCount = 0
+            var backgroundHits = 0
+            if maskCount > 0 {
+                let typical = maskSum / Float(maskCount) * 0.5
+                for y in b.y0..<b.y1 {
+                    for x in b.x0..<b.x1 where average[i][(y - b.y0) * w + (x - b.x0)] <= config.maskThreshold {
+                        backgroundCount += 1
+                        if edges[y * image.width + x] > typical { backgroundHits += 1 }
+                    }
                 }
             }
             let fraction = Double(maskCount) / Double(average[i].count)
             result.maskFractions[region.name] = fraction
             let learned = warm && fraction >= config.minMaskFraction && fraction <= config.maxMaskFraction
-            let presence = maskCount > 0 ? Double(hits) / Double(maskCount) : 0
+            let maskRate = maskCount > 0 ? Double(hits) / Double(maskCount) : 0
+            let backgroundRate = backgroundCount > 0 ? Double(backgroundHits) / Double(backgroundCount) : 0
+            let presence = backgroundRate < 1 ? max(0, min(1, (maskRate - backgroundRate) / (1 - backgroundRate))) : 0
             if learned { result.scores[region.name] = presence }
 
             // Learn: always during warm-up, then only while the overlay is visible.

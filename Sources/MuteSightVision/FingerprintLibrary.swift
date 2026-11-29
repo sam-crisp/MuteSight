@@ -72,15 +72,20 @@ public final class FingerprintLibrary {
         return verdict(.ad, n.ad, n.content) ?? verdict(.content, n.content, n.ad)
     }
 
-    /// Saves `print` under `label`, unless it duplicates a saved frame. A duplicate of the same kind counts as a hit;
-    /// a firm label overrides a soft entry of the other kind that it duplicates.
+    /// Saves `print` under `label`, unless it duplicates a saved frame. A firm label makes a duplicate firm. A soft
+    /// label counts as a hit only when it comes from another moment (another run, or a minute apart), so one mistaken
+    /// mute can't confirm itself. A firm label overrides a soft entry of the other kind that it duplicates.
     public func add(_ print: VNFeaturePrintObservation, label: FrameLabel, at time: Double) {
         let n = nearest(print, at: .infinity)  // include this run's entries for de-duplication
         let same = label.kind == .ad ? n.ad : n.content
         let other = label.kind == .ad ? n.content : n.ad
         if let same, same.0 < duplicateBelow {
-            entries[same.1].hits += 1
-            if label.firm { entries[same.1].firm = true }
+            let e = entries[same.1]
+            if label.firm {
+                entries[same.1].firm = true
+            } else if e.session != session || abs(e.time - time) > 60 {
+                entries[same.1].hits += 1
+            }
         } else {
             entries.append(Entry(print: print, kind: label.kind, firm: label.firm, source: label.source, added: Date(),
                                  hits: 0, session: session, time: time))

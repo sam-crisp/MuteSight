@@ -157,7 +157,24 @@ final class OverlayDetectorTests: XCTestCase {
         XCTAssertGreaterThan(back ?? 0, 0.8, "logo recognized again after the break")
     }
 
-    func testNoLogoMeansNoScore() {
+    func testBusyPictureIsNotTheLogo() {
+        // Sam's clip: a busy ad behind the corner kept the old score at 55-99%.
+        let detector = OverlayDetector(regions: OverlayDetector.Region.logoCorners)
+        var seed: UInt64 = 11
+        for _ in 0..<60 { _ = detector.process(frame(seed: &seed, logo: true)) }
+        var busy = GrayImage(width: 192, height: 108)
+        var score: Double = 1
+        for _ in 0..<12 {
+            for i in busy.pixels.indices {
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                busy.pixels[i] = (seed >> 40) & 1 == 0 ? 0.1 : 0.9  // strong edges everywhere
+            }
+            score = detector.process(busy).scores["top-left"] ?? 0
+        }
+        XCTAssertLessThan(score, 0.4, "edges everywhere are not the logo")
+    }
+
+        func testNoLogoMeansNoScore() {
         let detector = OverlayDetector(regions: OverlayDetector.Region.logoCorners)
         var seed: UInt64 = 7
         var last: OverlayDetector.Result?
@@ -360,7 +377,7 @@ final class LearningTests: XCTestCase {
         XCTAssertEqual(pressed?.retroLabel?.label.firm, false, "logo and score bar still up: maybe a phone call, so soft")
         XCTAssertNotNil(pressed?.feedback)
         XCTAssertTrue(snaps.last!.userMuted)
-        XCTAssertEqual(snaps.last?.frameLabel?.kind, .ad)
+        XCTAssertNil(snaps.last?.frameLabel, "logo and score bar plainly up: maybe a phone call, so nothing is learned")
     }
 
     func testUnmuteEndsAnInferredAd() {

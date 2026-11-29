@@ -54,6 +54,8 @@ public final class AnalysisPipeline {
         /// Save at most one fingerprint of each kind this often (seconds).
         public var saveAdEvery = 1.0
         public var saveContentEvery = 5.0
+        /// Skip ad fingerprints for this long after an ad label starts.
+        public var adOnsetSkipSeconds = 2.0
         /// Size of the straightened screen used for OCR and the preview.
         public var screenSize = CGSize(width: 1920, height: 1080)
         /// Size of the grayscale image used by the logo and score bar detectors.
@@ -85,7 +87,10 @@ public final class AnalysisPipeline {
     public let textReader = TextReader()
     public let markerScanner: MarkerScanner
     public let library: FingerprintLibrary
-    private var recentPrints: [(time: Double, print: VNFeaturePrintObservation)] = []
+    private var recentPrints: [(time: Double, print: VNFeaturePrintObservation, overlaysUp: Bool)] = []
+    /// When the current run of ad labels began; the first moments of a break are not saved (the cut may not have
+    /// happened yet on screen when the counter is first read).
+    private var adLabelSince: Double?
     private var lastPrintAt = -Double.infinity
     private var lastSaved: [FrameLabel.Kind: Double] = [:]
     private let context = CIContext(options: [.cacheIntermediates: false])
@@ -143,7 +148,8 @@ public final class AnalysisPipeline {
                 nearestAd = n.ad?.0
                 nearestContent = n.content?.0
                 match = library.match(print, at: frame.time)
-                recentPrints.append((frame.time, print))
+                let overlaysUp = (logo.best ?? 0) > 0.5 && (bar.best ?? (logo.best ?? 0)) > 0.5
+                recentPrints.append((frame.time, print, overlaysUp))
                 recentPrints.removeAll { $0.time < frame.time - 20 }
             }
         }
@@ -163,11 +169,17 @@ public final class AnalysisPipeline {
     private func learn(from snapshot: StatusSnapshot, print: VNFeaturePrintObservation?, at t: Double) {
         guard options.useFingerprints else { return }
         if let retro = snapshot.retroLabel {
-            for p in recentPrints where p.time >= retro.from && p.time <= retro.to {
+            // Frames where the show's overlays were plainly up are not taught as ads.
+            for p in recentPrints where p.time >= retro.from && p.time <= retro.to && !(retro.label.kind == .ad && p.overlaysUp) {
                 library.add(p.print, label: retro.label, at: p.time)
             }
         }
+        if snapshot.frameLabel?.kind == .ad { adLabelSince = adLabelSince ?? t } else { adLabelSince = nil }
         guard let print, let label = snapshot.frameLabel else { return }
+        if label.kind == .ad {
+            if t - (adLabelSince ?? t) < options.adOnsetSkipSeconds { return }
+            if recentPrints.last?.time == t, recentPrints.last?.overlaysUp == true { return }
+        }
         let every = label.kind == .ad ? options.saveAdEvery : options.saveContentEvery
         guard t - (lastSaved[label.kind] ?? -Double.infinity) >= every else { return }
         lastSaved[label.kind] = t
