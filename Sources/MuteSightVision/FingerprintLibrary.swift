@@ -112,8 +112,10 @@ public final class FingerprintLibrary {
     }
 
     public func save(to url: URL) throws {
-        let prints = entries.map(\.print) as NSArray
-        let data = try NSKeyedArchiver.archivedData(withRootObject: prints, requiringSecureCoding: true)
+        // One archive per print: archiving the whole array nests the prints' timeRange dictionaries too deep
+        // for NSKeyedUnarchiver to read back ("contains too many nested (NSDictionary)s").
+        let blobs = try entries.map { try NSKeyedArchiver.archivedData(withRootObject: $0.print, requiringSecureCoding: true) }
+        let data = try PropertyListEncoder().encode(blobs)
         let meta = try JSONEncoder().encode(entries.map { Meta(kind: $0.kind, firm: $0.firm, source: $0.source, added: $0.added, hits: $0.hits) })
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         try data.write(to: url.appendingPathComponent("prints.archive"), options: .atomic)
@@ -126,8 +128,13 @@ public final class FingerprintLibrary {
         let metaURL = url.appendingPathComponent("entries.json")
         guard FileManager.default.fileExists(atPath: printsURL.path),
               FileManager.default.fileExists(atPath: metaURL.path) else { return }
-        let prints = try NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: VNFeaturePrintObservation.self,
-                                                                     from: Data(contentsOf: printsURL)) ?? []
+        let blobs = try PropertyListDecoder().decode([Data].self, from: Data(contentsOf: printsURL))
+        let prints = try blobs.map { blob -> VNFeaturePrintObservation in
+            guard let p = try NSKeyedUnarchiver.unarchivedObject(ofClass: VNFeaturePrintObservation.self, from: blob) else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            return p
+        }
         let meta = try JSONDecoder().decode([Meta].self, from: Data(contentsOf: metaURL))
         let other = UUID()  // loaded entries are never "this run"
         entries = zip(prints, meta).map { p, m in
