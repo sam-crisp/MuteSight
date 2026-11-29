@@ -415,10 +415,12 @@ public final class StatusEngine {
             label = FrameLabel(kind: .ad, firm: true, source: "ad counter")
         } else if showGone {
             label = FrameLabel(kind: .ad, firm: true, source: "logo and score bar gone")
-        } else if userMutedSince != nil, !previewMarker, !bothPresent {
-            // Muted with the show's logo and score bar still up: maybe a phone call, so nothing is learned. Firm only
-            // when the overlays agree the show is gone.
-            label = FrameLabel(kind: .ad, firm: (logoNow ?? 1) < config.presentAbove, source: "you muted")
+        } else if userMutedSince != nil, !previewMarker {
+            // Muted with the show's logo and score bar still up: maybe a phone call, so nothing is learned (not even
+            // "show", in case the overlays are misread during an ad). Firm only when the overlays agree the show is gone.
+            if !bothPresent {
+                label = FrameLabel(kind: .ad, firm: (logoNow ?? 1) < config.presentAbove, source: "you muted")
+            }
         } else if recentUnmute, !previewMarker {
             label = FrameLabel(kind: .content, firm: bothPresent || (!scoreBarEverSeen && (logoNow ?? 0) > config.overlaysBackAbove),
                                source: "you unmuted")
