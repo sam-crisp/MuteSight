@@ -63,6 +63,8 @@ public struct StatusSnapshot: Equatable, Sendable {
     public var userMuted = false
     /// Presses so far that told the app it was wrong.
     public var corrections = 0
+    /// The vision-language model's latest verdict, while it still counts.
+    public var judge: JudgeVerdict?
 
     public enum Phase: String, Codable, Sendable { case content, ad, preview, unsure }
 
@@ -130,6 +132,15 @@ public final class StatusEngine {
         public var fingerprintContentWeight = 2.0
         /// A firm ad match decides once this many fingerprinted frames in a row match ads.
         public var fingerprintStreak = 2
+        /// Vision-language model verdicts (backup evidence; markers still win, a recent unmute overrides it).
+        /// An ad / promo verdict pulls the log-odds down by `judgeAdWeight × confidence`, a program verdict up by
+        /// `judgeProgramWeight × confidence`. `judgeStreak` ad or promo verdicts in a row at `judgeDecisiveAbove`
+        /// or more decide the phase. A verdict counts for `judgeHoldSeconds` after the frame it judged.
+        public var judgeAdWeight = 3.0
+        public var judgeProgramWeight = 2.0
+        public var judgeDecisiveAbove = 0.7
+        public var judgeStreak = 2
+        public var judgeHoldSeconds = 5.0
         /// Likelihood thresholds for the overall phase.
         public var contentAbove = 0.65
         public var adBelow = 0.35
@@ -162,6 +173,8 @@ public final class StatusEngine {
     private var lastShowSeenAt: Double?
     private var lastFingerprint: (time: Double, match: FingerprintMatch?)?
     private var adPrintStreak = 0
+    private var lastJudge: JudgeVerdict?
+    private var judgeAdStreak = 0
     private var phaseCandidate: (phase: StatusSnapshot.Phase, since: Double)?
     private var stablePhase: StatusSnapshot.Phase = .unsure
 
@@ -262,6 +275,10 @@ public final class StatusEngine {
         }
         pendingMuteEvents.removeAll()
         let recentUnmute = lastUnmuteAt.map { t - $0 < config.userUnmuteSeconds } ?? false
+        if let v = s.judge {
+            judgeAdStreak = v.label != .program && v.confidence >= config.judgeDecisiveAbove ? judgeAdStreak + 1 : 0
+            lastJudge = v
+        }
 
         func active(_ kind: MarkerKind, within hold: Double) -> Marker? {
             lastMarker[kind].flatMap { t - $0.time <= hold ? $0.marker : nil }
@@ -303,6 +320,11 @@ public final class StatusEngine {
         let fp = lastFingerprint.flatMap { t - $0.time <= 1.5 ? $0.match : nil }
         let printAd = fp?.kind == .ad && fp?.firm == true && adPrintStreak >= config.fingerprintStreak && !recentUnmute
 
+        let judgeNow = lastJudge.flatMap { t - $0.time <= config.judgeHoldSeconds ? $0 : nil }
+        // Two confident ad / promo verdicts in a row decide, unless Sam just unmuted.
+        let judgeDecides = judgeNow.map { $0.label != .program } ?? false
+            && judgeAdStreak >= config.judgeStreak && !recentUnmute
+
         let adMarker = counter != nil || skipAd != nil || countdownHold
         let previewMarker = !adMarker && (skipPreview != nil || continuePrompt != nil)
 
@@ -313,6 +335,10 @@ public final class StatusEngine {
         if userMutedSince != nil { z += config.userMuteWeight }
         if recentUnmute { z += config.userUnmuteWeight }
         if let p = fp { z += p.kind == .ad ? config.fingerprintAdWeight : config.fingerprintContentWeight }
+        if let v = judgeNow {
+            if v.label == .program { z += config.judgeProgramWeight * v.confidence }
+            else if !recentUnmute { z -= config.judgeAdWeight * v.confidence }
+        }
         if let l = logoNow, logoEverSeen { z += config.logoWeight * (l - 0.5) * 2 }
         if let b = barNow, scoreBarEverSeen { z += config.scoreBarWeight * (b - 0.5) * 2 }
         if sportsText { z += config.sportsTextWeight }
@@ -332,6 +358,9 @@ public final class StatusEngine {
         } else if let m = skipPreview ?? continuePrompt {
             raw = .preview
             reason = (m.kind == .skipPreview ? "Skip button " : "Continue prompt ") + m.summary
+        } else if judgeDecides, let v = judgeNow {
+            raw = v.label == .promo ? .preview : .ad
+            reason = "Model: " + (v.clues.isEmpty ? v.label.rawValue : v.clues)
         } else if printAd, let p = fp {
             raw = .ad
             reason = String(format: "Matches an ad seen before (distance %.2f)", p.distance)
@@ -355,7 +384,9 @@ public final class StatusEngine {
             raw = .unsure
             reason = "Not enough evidence"
         }
-        let markerDriven = adMarker || previewMarker || printAd || showGone
+        let judgeAd = judgeDecides && judgeNow?.label == .ad
+        let judgePromo = judgeDecides && judgeNow?.label == .promo && !adMarker && !previewMarker
+        let markerDriven = adMarker || previewMarker || judgeDecides || printAd || showGone
         let dwell: Double
         switch raw {
         case _ where markerDriven: dwell = 0
@@ -373,15 +404,15 @@ public final class StatusEngine {
         dots.append(Dot(kind: .sound, level: soundState == .on ? .on : soundState == .off ? .off : .unknown,
                         confidence: soundConf, value: sound.levelDB, detail: soundDetail))
 
-        let decisiveAd = adMarker || printAd || showGone
+        let decisiveAd = adMarker || judgeAd || printAd || showGone
         let adLevel: DotLevel = decisiveAd ? .on : stablePhase == .ad || (raw == .ad) ? .uncertain : .off
         dots.append(Dot(kind: .ad, level: adLevel,
                         confidence: decisiveAd ? 0.9 : abs(likelihood - 0.5) * 2, value: nil,
                         detail: decisiveAd || raw == .ad ? reason : "No ad counter or Skip Ad button"))
 
-        let previewLevel: DotLevel = previewMarker ? .on : (stablePhase == .preview || previewNow >= 0.25) ? .uncertain : .off
+        let previewLevel: DotLevel = previewMarker || judgePromo ? .on : (stablePhase == .preview || previewNow >= 0.25) ? .uncertain : .off
         let previewDetail: String
-        if previewMarker { previewDetail = reason }
+        if previewMarker || judgePromo { previewDetail = reason }
         else if previewNow > 0.05 { previewDetail = String(format: "Promo words (%.0f%%)", previewNow * 100) }
         else { previewDetail = "No Skip or Continue button" }
         dots.append(Dot(kind: .preview, level: previewLevel, confidence: previewMarker ? 0.9 : previewNow,
@@ -425,19 +456,24 @@ public final class StatusEngine {
             label = FrameLabel(kind: .content, firm: bothPresent || (!scoreBarEverSeen && (logoNow ?? 0) > config.overlaysBackAbove),
                                source: "you unmuted")
         } else if !previewMarker, (logoNow ?? 0) > config.overlaysBackAbove,
-                  !scoreBarEverSeen || (barNow ?? 0) > config.overlaysBackAbove, previewNow < 0.25 {
+                  !scoreBarEverSeen || (barNow ?? 0) > config.overlaysBackAbove, previewNow < 0.25, !judgeDecides {
             label = FrameLabel(kind: .content, firm: true, source: "show overlays")
+        } else if judgeAd {
+            // The model never teaches the library firmly: a soft label needs confirmation from another moment.
+            label = FrameLabel(kind: .ad, firm: false, source: "model")
         }
 
         let active = [counter, skipAd, skipPreview, continuePrompt].compactMap { $0 }
         let shownCounter = counter
-        return StatusSnapshot(
+        var snapshot = StatusSnapshot(
             time: t, dots: dots, contentLikelihood: likelihood, phase: stablePhase,
             adBadgeText: shownCounter?.text,
             adSecondsRemaining: shownCounter?.remainingSeconds
                 ?? (countdownHold ? adEndsAt.map { Int(max(0, $0 - t).rounded()) } : nil),
             activeMarkers: active, reason: reason, muteEvent: muteEvent, frameLabel: label, retroLabel: retro,
             feedback: feedback, userMuted: userMutedSince != nil, corrections: corrections)
+        snapshot.judge = judgeNow
+        return snapshot
     }
 
     private func updatePhase(_ raw: StatusSnapshot.Phase, at t: Double, dwell: Double) {
