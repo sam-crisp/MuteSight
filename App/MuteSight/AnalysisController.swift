@@ -32,6 +32,7 @@ final class AnalysisController: ObservableObject {
     private var camera: CameraSource?
     private var task: Task<Void, Never>?
     private var orientationObserver: NSObjectProtocol?
+    private let chime = Chime()
 
     init() {
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
@@ -118,6 +119,10 @@ final class AnalysisController: ObservableObject {
     private func apply(_ out: AnalysisPipeline.Output, text: [String]?, events: [StatusEvent], learned: (ads: Int, show: Int)) {
         snapshot = out.snapshot
         screen = out.screen
+        // One chime per press the app is learning from (the engine only writes feedback for presses it acts on).
+        if let press = out.snapshot.muteEvent, out.snapshot.feedback != nil {
+            chime.play(press.change == .muted ? .muted : .unmuted)
+        }
         self.events = events.suffix(30).reversed()
         if let text { lastText = text }
         debug = Debug(logo: out.signals.logoScore, scoreBar: out.signals.scoreBarScore,
