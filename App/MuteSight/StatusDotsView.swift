@@ -1,4 +1,5 @@
 import MuteSightCore
+import MuteSightVision
 import SwiftUI
 
 /// The seven colored dots: what MuteSight thinks is happening on the TV.
@@ -130,5 +131,27 @@ struct DotView: View {
             }
         }
         .frame(width: 18, height: 18)
+    }
+}
+
+/// "TV found / locked": whether the camera has found the TV and locked onto it (the crop stops moving once locked).
+struct TVStatusBadge: View {
+    let status: ScreenLocator.Status?
+
+    var body: some View {
+        let (text, icon, color): (String, String, Color) = {
+            switch status {
+            case .locked: return ("TV locked", "lock.fill", .green)
+            case .found: return ("TV found", "tv", .yellow)
+            case .manual: return ("Manual crop", "crop", .blue)
+            case .searching, .none: return ("Looking for the TV", "magnifyingglass", .gray)
+            }
+        }()
+        Label(text, systemImage: icon)
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(color.opacity(0.25)))
+            .foregroundStyle(color)
     }
 }

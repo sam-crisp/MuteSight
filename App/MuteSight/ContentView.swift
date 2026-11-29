@@ -27,6 +27,9 @@ struct ContentView: View {
             layout {
                 VStack(alignment: .leading, spacing: 12) {
                     ScreenPreview(image: controller.screen, running: controller.running)
+                        .overlay(alignment: .topLeading) {
+                            if controller.running { TVStatusBadge(status: controller.screenStatus).padding(8) }
+                        }
                     sourceButtons
                     if showDebug { DebugPanel() }
                 }

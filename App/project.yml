@@ -4,6 +4,7 @@ options:
   bundleIdPrefix: com.mutesight
   deploymentTarget:
     iOS: "17.0"
+    macOS: "14.0"
 packages:
   MuteSightKit:
     path: ..
@@ -38,5 +39,43 @@ targets:
         CODE_SIGN_STYLE: Automatic
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+
+  # Mac version for testing: Continuity Camera (iPhone on a stand) + Qwen2.5-VL-3B running locally.
+  MuteSightMac:
+    type: application
+    platform: macOS
+    sources:
+      - Mac
+      - MuteSight/StatusDotsView.swift
+    dependencies:
+      - package: MuteSightKit
+        product: MuteSightCore
+      - package: MuteSightKit
+        product: MuteSightVision
+      - package: MuteSightKit
+        product: MuteSightJudge
+    info:
+      path: Mac/Info.plist
+      properties:
+        CFBundleDisplayName: MuteSight
+        NSCameraUsageDescription: MuteSight watches your TV through a camera (such as your iPhone on a stand) to tell shows from ads. Video stays on this Mac.
+        NSMicrophoneUsageDescription: MuteSight listens to how loud the room is to tell whether the TV sound is on. Audio stays on this Mac.
+        LSApplicationCategoryType: public.app-category.utilities
+    entitlements:
+      path: Mac/MuteSightMac.entitlements
+      properties:
+        # Not sandboxed, so it can share the Hugging Face model cache (~/.cache/huggingface) with the Python tools.
+        com.apple.security.device.camera: true
+        com.apple.security.device.audio-input: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mutesight.mac
+        PRODUCT_NAME: MuteSight
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: NO
+        SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"

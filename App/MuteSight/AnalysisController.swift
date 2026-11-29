@@ -27,6 +27,7 @@ final class AnalysisController: ObservableObject {
     @Published var lastText: [String] = []
     @Published var debug: Debug?
     @Published var errorMessage: String?
+    @Published var screenStatus: ScreenLocator.Status?
 
     private var source: FrameSource?
     private var camera: CameraSource?
@@ -119,6 +120,7 @@ final class AnalysisController: ObservableObject {
     private func apply(_ out: AnalysisPipeline.Output, text: [String]?, events: [StatusEvent], learned: (ads: Int, show: Int)) {
         snapshot = out.snapshot
         screen = out.screen
+        screenStatus = out.screenStatus
         // One chime per press the app is learning from (the engine only writes feedback for presses it acts on).
         if let press = out.snapshot.muteEvent, out.snapshot.feedback != nil {
             chime.play(press.change == .muted ? .muted : .unmuted)

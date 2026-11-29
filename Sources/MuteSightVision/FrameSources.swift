@@ -280,3 +280,116 @@ public final class CameraSource: NSObject, FrameSource, AVCaptureVideoDataOutput
     }
 }
 #endif
+
+#if os(macOS)
+/// A Mac camera plus microphone level, delivered at the analysis rate. Prefers an iPhone through Continuity Camera
+/// (on a stand, pointed at the TV), then an external camera, then the built-in one. The microphone prefers the
+/// same iPhone's microphone when it shows up as an audio device.
+public final class MacCameraSource: NSObject, FrameSource, AVCaptureVideoDataOutputSampleBufferDelegate,
+    AVCaptureAudioDataOutputSampleBufferDelegate {
+    public let session = AVCaptureSession()
+    public var fps: Double
+    public private(set) var cameraName = ""
+    public private(set) var microphoneName = ""
+
+    private let videoQueue = DispatchQueue(label: "mutesight.mac.camera")
+    private let audioQueue = DispatchQueue(label: "mutesight.mac.mic")
+    private let lock = NSLock()
+    private var continuation: AsyncStream<AnalysisFrame>.Continuation?
+    private var startTime: Double?
+    private var lastYield = -Double.infinity
+    private var micDB: Double?
+
+    public init(fps: Double = 4) {
+        self.fps = fps
+    }
+
+    /// Cameras in order of preference: Continuity Camera (iPhone), external, built-in.
+    public static func availableCameras() -> [AVCaptureDevice] {
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.continuityCamera, .external, .builtInWideAngleCamera], mediaType: .video, position: .unspecified)
+        func rank(_ d: AVCaptureDevice) -> Int {
+            switch d.deviceType {
+            case .continuityCamera: return 0
+            case .external: return 1
+            default: return 2
+            }
+        }
+        return session.devices.sorted { rank($0) < rank($1) }
+    }
+
+    public func configure(camera preferred: AVCaptureDevice? = nil) throws {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        session.sessionPreset = session.canSetSessionPreset(.hd4K3840x2160) ? .hd4K3840x2160 : .high
+
+        guard let camera = preferred ?? Self.availableCameras().first else {
+            throw NSError(domain: "MuteSight", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "No camera found. Put your iPhone on a stand near the Mac (Continuity Camera), or connect a camera."])
+        }
+        cameraName = camera.localizedName
+        let input = try AVCaptureDeviceInput(device: camera)
+        if session.canAddInput(input) { session.addInput(input) }
+        if !session.canSetSessionPreset(.hd4K3840x2160), session.canSetSessionPreset(.hd1920x1080) {
+            session.sessionPreset = .hd1920x1080
+        }
+
+        let video = AVCaptureVideoDataOutput()
+        video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        video.alwaysDiscardsLateVideoFrames = true
+        video.setSampleBufferDelegate(self, queue: videoQueue)
+        if session.canAddOutput(video) { session.addOutput(video) }
+
+        let mics = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone], mediaType: .audio, position: .unspecified).devices
+        let mic = mics.first { $0.localizedName.localizedCaseInsensitiveContains("iphone") }
+            ?? AVCaptureDevice.default(for: .audio)
+        if let mic, let micInput = try? AVCaptureDeviceInput(device: mic), session.canAddInput(micInput) {
+            microphoneName = mic.localizedName
+            session.addInput(micInput)
+            let audio = AVCaptureAudioDataOutput()
+            audio.setSampleBufferDelegate(self, queue: audioQueue)
+            if session.canAddOutput(audio) { session.addOutput(audio) }
+        }
+    }
+
+    public func frames() -> AsyncStream<AnalysisFrame> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            self.lock.withLock {
+                self.continuation = continuation
+                self.startTime = nil
+                self.lastYield = -.infinity
+            }
+            self.videoQueue.async { self.session.startRunning() }
+            continuation.onTermination = { [weak self] _ in self?.stop() }
+        }
+    }
+
+    public func stop() {
+        videoQueue.async { [session] in if session.isRunning { session.stopRunning() } }
+        lock.withLock {
+            continuation?.finish()
+            continuation = nil
+        }
+    }
+
+    public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                              from connection: AVCaptureConnection) {
+        if output is AVCaptureAudioDataOutput {
+            let power = connection.audioChannels.map { Double($0.averagePowerLevel) }
+            if let loudest = power.max() { lock.withLock { micDB = loudest } }
+            return
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let (cont, time, db): (AsyncStream<AnalysisFrame>.Continuation?, Double, Double?) = lock.withLock {
+            if startTime == nil { startTime = pts }
+            let t = pts - (startTime ?? pts)
+            guard t - lastYield >= 1 / fps else { return (nil, t, nil) }
+            lastYield = t
+            return (continuation, t, micDB)
+        }
+        guard let cont else { return }
+        cont.yield(AnalysisFrame(image: CIImage(cvPixelBuffer: pixelBuffer), time: time, audioLevelDB: db))
+    }
+}
+#endif
