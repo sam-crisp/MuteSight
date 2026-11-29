@@ -33,6 +33,20 @@ was just seen is read every frame; the other corners take turns, favoring top-ri
 on the counter holds the ad state until it runs out, even if an advertiser's end card covers the counter; it ends
 early only when the show's logo and score bar have been back for 3 seconds.
 
+**When there is no counter** (live channels often pass the network's own ads through with no player graphics):
+
+- *Live sports rule:* if the show's logo and score bar were both on screen recently and both disappear for 3
+  seconds, it's an ad.
+- *Your mute presses teach it.* The mic spots a mute or unmute as a sharp loudness step (not a fade, and not the
+  short silence between two ads). Muting while the app thought the show was on is a correction: the last 10
+  seconds and everything until you unmute are saved as ad frames. Unmuting during what it thought was an ad ends
+  the ad and saves the show. A press alone is a "soft" label (you might mute for a phone call); it becomes firm
+  when the logo and score bar agree, or when the same frames are seen again.
+- *Fingerprint library:* small Vision feature prints of the screen, labeled by the ad counter, the sports rule and
+  your presses, saved on the phone (Application Support/Fingerprints). Two firm ad matches in a row mean an ad, so
+  repeat commercials are caught with or without a counter. A match never labels frames itself, so the library
+  can't teach itself.
+
 `PlatformHint` in `Markers.swift` lists where each service puts its counter and buttons. Only YouTube TV's
 top-right counter is confirmed from a real clip; the rest are guesses until we have a clip from each service, and
 the scanner reads every corner anyway.
@@ -68,7 +82,8 @@ swift run -c release mutesight-replay ~/Movies/IMG_2662.MOV --labels Fixtures/IM
 The replay prints one line per second (phase, content %, the dots, logo and score-bar scores, audio level, and
 what decided the phase), the markers it saw, and how well the phase matches the labels. `--verbose` also prints
 the text read in each corner. Add `--snapshots /tmp/ms` to save the straightened screen every
-5 seconds, and `--crop x,y,w,h` (normalized, top-left origin) if it picks the wrong rectangle as the TV.
+5 seconds, `--library DIR` to load and save a fingerprint library, `--no-markers` to see how it does without
+the ad counter, `--presses 80:mute,104:unmute` to pretend you pressed mute, and `--crop x,y,w,h` (normalized, top-left origin) if it picks the wrong rectangle as the TV.
 
 **The iPhone app:**
 

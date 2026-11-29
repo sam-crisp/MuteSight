@@ -54,6 +54,10 @@ public struct FrameSignals: Sendable {
     public var audioLevelDB: Double?
     /// Whether the TV's own mute icon is on screen. Not detected in Version 0.
     public var muteIconVisible: Bool?
+    /// The fingerprint library's verdict, when it was checked this frame and found a close match.
+    public var fingerprint: FingerprintMatch?
+    /// The library was checked this frame (so a `nil` fingerprint means "no match", not "not checked").
+    public var fingerprintChecked: Bool
 
     public init(
         time: Double,
@@ -62,7 +66,9 @@ public struct FrameSignals: Sendable {
         logoScore: Double? = nil,
         scoreBarScore: Double? = nil,
         audioLevelDB: Double? = nil,
-        muteIconVisible: Bool? = nil
+        muteIconVisible: Bool? = nil,
+        fingerprint: FingerprintMatch? = nil,
+        fingerprintChecked: Bool = false
     ) {
         self.time = time
         self.text = text
@@ -71,5 +77,7 @@ public struct FrameSignals: Sendable {
         self.scoreBarScore = scoreBarScore
         self.audioLevelDB = audioLevelDB
         self.muteIconVisible = muteIconVisible
+        self.fingerprint = fingerprint
+        self.fingerprintChecked = fingerprintChecked || fingerprint != nil
     }
 }

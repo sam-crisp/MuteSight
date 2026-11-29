@@ -14,6 +14,9 @@ final class AnalysisController: ObservableObject {
         var audioDB: Double?
         var milliseconds: Double
         var screenFound: Bool
+        var learnedAds: Int
+        var learnedShow: Int
+        var corrections: Int
     }
 
     @Published var snapshot: StatusSnapshot?
@@ -84,16 +87,27 @@ final class AnalysisController: ObservableObject {
         snapshot = nil
         events = []
         UIApplication.shared.isIdleTimerDisabled = true  // keep watching; the phone should be on a stand and plugged in
-        let pipeline = AnalysisPipeline()
+        // The fingerprint library lives on the phone and grows every time the app watches.
+        let library = FingerprintLibrary()
+        let libraryURL = Self.libraryURL
+        try? library.load(from: libraryURL)
+        let pipeline = AnalysisPipeline(library: library)
 
         task = Task.detached(priority: .userInitiated) { [weak self] in
+            var lastSave = Date()
             for await frame in source.frames() {
                 if Task.isCancelled { break }
                 let out = pipeline.process(frame)
+                if Date().timeIntervalSince(lastSave) > 60 {
+                    lastSave = Date()
+                    try? library.save(to: libraryURL)
+                }
                 let text = out.signals.text?.map(\.text)
                 let events = pipeline.engine.events
-                await MainActor.run { self?.apply(out, text: text, events: events) }
+                let learned = (ads: library.adCount, show: library.contentCount)
+                await MainActor.run { self?.apply(out, text: text, events: events, learned: learned) }
             }
+            try? library.save(to: libraryURL)
             await MainActor.run {
                 onEnd?()
                 if self?.source === source { self?.running = false }
@@ -101,14 +115,20 @@ final class AnalysisController: ObservableObject {
         }
     }
 
-    private func apply(_ out: AnalysisPipeline.Output, text: [String]?, events: [StatusEvent]) {
+    private func apply(_ out: AnalysisPipeline.Output, text: [String]?, events: [StatusEvent], learned: (ads: Int, show: Int)) {
         snapshot = out.snapshot
         screen = out.screen
         self.events = events.suffix(30).reversed()
         if let text { lastText = text }
         debug = Debug(logo: out.signals.logoScore, scoreBar: out.signals.scoreBarScore,
                       audioDB: out.signals.audioLevelDB, milliseconds: out.processingSeconds * 1000,
-                      screenFound: out.screenFound)
+                      screenFound: out.screenFound, learnedAds: learned.ads, learnedShow: learned.show,
+                      corrections: out.snapshot.corrections)
+    }
+
+    nonisolated static var libraryURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appendingPathComponent("Fingerprints", isDirectory: true)
     }
 
     private func updateOrientation() {

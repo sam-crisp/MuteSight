@@ -51,6 +51,18 @@ public struct StatusSnapshot: Equatable, Sendable {
     public var activeMarkers: [Marker] = []
     /// One line on what decided the phase, for the UI and the replay log.
     public var reason: String = ""
+    /// Sam muted or unmuted the TV on this frame.
+    public var muteEvent: MuteEvent?
+    /// What this frame should be saved as in the fingerprint library (never decided by the library itself).
+    public var frameLabel: FrameLabel?
+    /// Earlier frames to label too, after a press.
+    public var retroLabel: RetroLabel?
+    /// What the app learned from a press on this frame, in words.
+    public var feedback: String?
+    /// Sam has the TV muted (as far as the app can tell).
+    public var userMuted = false
+    /// Presses so far that told the app it was wrong.
+    public var corrections = 0
 
     public enum Phase: String, Codable, Sendable { case content, ad, preview, unsure }
 
@@ -99,6 +111,25 @@ public final class StatusEngine {
         public var previewWordsWeight = -1.5
         public var adWordsWeight = -0.6
         public var sportsTextWeight = 0.5
+        /// Set false to ignore ad counters and Skip / Continue buttons (to test the other signals on a clip).
+        public var useMarkers = true
+        /// Live sports rule: logo and score bar both below this for `showGoneSeconds` means an ad, if both were on
+        /// screen within `showSeenWithinSeconds`. Stops after `showGoneMaxSeconds` (game over, channel changed).
+        public var showGoneBelow = 0.35
+        public var showGoneSeconds = 3.0
+        public var showSeenWithinSeconds = 600.0
+        public var showGoneMaxSeconds = 300.0
+        /// Sam's presses. Muting pulls toward ad; unmuting pulls toward content and pauses the inferred-ad rules.
+        public var userMuteWeight = -2.0
+        public var userUnmuteWeight = 3.0
+        public var userUnmuteSeconds = 30.0
+        /// A mute also labels this many seconds before it (Sam presses a little after the ad starts).
+        public var retroSeconds = 10.0
+        /// Fingerprint library matches.
+        public var fingerprintAdWeight = -2.5
+        public var fingerprintContentWeight = 2.0
+        /// A firm ad match decides once this many fingerprinted frames in a row match ads.
+        public var fingerprintStreak = 2
         /// Likelihood thresholds for the overall phase.
         public var contentAbove = 0.65
         public var adBelow = 0.35
@@ -122,6 +153,15 @@ public final class StatusEngine {
     private var scoreBarEverSeen = false
     private var sound = SoundEstimator()
     private var breakTimer = BreakTimer()
+    private var muteDetector = MuteStepDetector()
+    private var pendingMuteEvents: [MuteEvent] = []
+    private var userMutedSince: Double?
+    private var lastUnmuteAt: Double?
+    private var corrections = 0
+    private var showGoneSince: Double?
+    private var lastShowSeenAt: Double?
+    private var lastFingerprint: (time: Double, match: FingerprintMatch?)?
+    private var adPrintStreak = 0
     private var phaseCandidate: (phase: StatusSnapshot.Phase, since: Double)?
     private var stablePhase: StatusSnapshot.Phase = .unsure
 
@@ -133,8 +173,16 @@ public final class StatusEngine {
         adWords = TimeSmoother(timeConstant: config.textTau)
     }
 
+    /// A mute change reported by something other than the mic (the TV's own API, later). Applied on the next frame.
+    public func noteMuteChange(_ event: MuteEvent) {
+        pendingMuteEvents.append(event)
+    }
+
     public func ingest(_ s: FrameSignals) -> StatusSnapshot {
         let t = s.time
+        var muteEvent: MuteEvent?
+        var retro: RetroLabel?
+        var feedback: String?
 
         // 1. Update cues.
         if let l = s.logoScore {
@@ -145,7 +193,7 @@ public final class StatusEngine {
             scoreBar.update(b, at: t)
             if b > config.presentAbove { scoreBarEverSeen = true }
         }
-        if s.text != nil || s.markerText != nil {
+        if config.useMarkers, s.text != nil || s.markerText != nil {
             let hint = counterSpot.flatMap { t - $0.time < 60 ? $0.box : nil }
             for m in MarkerParser.parse((s.markerText ?? []) + (s.text ?? []), counterHint: hint) {
                 lastMarker[m.kind] = (t, m)
@@ -165,7 +213,55 @@ public final class StatusEngine {
             if let p = previewWords.value { previewWords.update(p * 0.98, at: t) }
             if let a = adWords.value { adWords.update(a * 0.98, at: t) }
         }
-        if let db = s.audioLevelDB { sound.update(db: db, at: t) }
+        if let db = s.audioLevelDB {
+            sound.update(db: db, at: t)
+            if let e = muteDetector.update(db: db, at: t) { pendingMuteEvents.append(e) }
+        }
+        if s.muteIconVisible == true, userMutedSince == nil {
+            pendingMuteEvents.append(MuteEvent(time: t, change: .muted, source: "icon"))
+        }
+        if let f = s.fingerprint {
+            lastFingerprint = (t, f)
+            adPrintStreak = f.kind == .ad ? adPrintStreak + 1 : 0
+        } else if s.fingerprintChecked {
+            lastFingerprint = (t, nil)
+            adPrintStreak = 0
+        }
+
+        // Sam's presses: what the app thought at that moment decides what they teach.
+        for e in pendingMuteEvents {
+            muteEvent = e
+            var said: String?
+            switch e.change {
+            case .muted where userMutedSince == nil:
+                userMutedSince = e.time
+                let agreed = stablePhase == .ad || stablePhase == .preview
+                if !agreed { corrections += 1 }
+                retro = RetroLabel(from: e.time - config.retroSeconds, to: e.time,
+                                   label: FrameLabel(kind: .ad, firm: agreed, source: "you muted"))
+                said = agreed
+                    ? "You muted during the \(stablePhase == .ad ? "ad" : "promo"): agreed."
+                    : "You muted while I thought the show was on. Remembering this as an ad."
+            case .unmuted:
+                let wasWrong = stablePhase == .ad
+                if wasWrong { corrections += 1 }
+                userMutedSince = nil
+                lastUnmuteAt = e.time
+                adEndsAt = nil
+                showGoneSince = nil
+                said = wasWrong
+                    ? "You unmuted while I thought an ad was on. Ending the ad and remembering this as the show."
+                    : "You unmuted: the show is on."
+            default:
+                break
+            }
+            if let said {
+                feedback = said
+                events.append(StatusEvent(time: t, message: said))
+            }
+        }
+        pendingMuteEvents.removeAll()
+        let recentUnmute = lastUnmuteAt.map { t - $0 < config.userUnmuteSeconds } ?? false
 
         func active(_ kind: MarkerKind, within hold: Double) -> Marker? {
             lastMarker[kind].flatMap { t - $0.time <= hold ? $0.marker : nil }
@@ -193,6 +289,20 @@ public final class StatusEngine {
                 countdownHold = counter == nil && skipAd == nil
             }
         }
+        // Live sports rule: the show's logo and score bar both gone.
+        let bothPresent = logoEverSeen && scoreBarEverSeen && (logoNow ?? 0) > config.presentAbove
+            && (barNow ?? 0) > config.presentAbove
+        if bothPresent { lastShowSeenAt = t }
+        let bothGone = logoEverSeen && scoreBarEverSeen
+            && (logoNow ?? 1) < config.showGoneBelow && (barNow ?? 1) < config.showGoneBelow
+            && (lastShowSeenAt.map { t - $0 < config.showSeenWithinSeconds } ?? false)
+        if bothGone, !recentUnmute { showGoneSince = showGoneSince ?? t } else { showGoneSince = nil }
+        let goneFor = showGoneSince.map { t - $0 } ?? 0
+        let showGone = goneFor >= config.showGoneSeconds && goneFor <= config.showGoneMaxSeconds
+
+        let fp = lastFingerprint.flatMap { t - $0.time <= 1.5 ? $0.match : nil }
+        let printAd = fp?.kind == .ad && fp?.firm == true && adPrintStreak >= config.fingerprintStreak && !recentUnmute
+
         let adMarker = counter != nil || skipAd != nil || countdownHold
         let previewMarker = !adMarker && (skipPreview != nil || continuePrompt != nil)
 
@@ -200,6 +310,9 @@ public final class StatusEngine {
         var z = config.prior
         if adMarker { z += config.adMarkerWeight }
         if previewMarker { z += config.previewMarkerWeight }
+        if userMutedSince != nil { z += config.userMuteWeight }
+        if recentUnmute { z += config.userUnmuteWeight }
+        if let p = fp { z += p.kind == .ad ? config.fingerprintAdWeight : config.fingerprintContentWeight }
         if let l = logoNow, logoEverSeen { z += config.logoWeight * (l - 0.5) * 2 }
         if let b = barNow, scoreBarEverSeen { z += config.scoreBarWeight * (b - 0.5) * 2 }
         if sportsText { z += config.sportsTextWeight }
@@ -219,20 +332,30 @@ public final class StatusEngine {
         } else if let m = skipPreview ?? continuePrompt {
             raw = .preview
             reason = (m.kind == .skipPreview ? "Skip button " : "Continue prompt ") + m.summary
+        } else if printAd, let p = fp {
+            raw = .ad
+            reason = String(format: "Matches an ad seen before (distance %.2f)", p.distance)
+        } else if showGone {
+            raw = .ad
+            reason = String(format: "Logo and score bar gone for %.0f s", goneFor)
         } else if likelihood >= config.contentAbove {
             raw = .content
-            reason = logoNow.map { String(format: "Logo %.0f%%", $0 * 100) } ?? "No ad markers"
+            if recentUnmute { reason = "You unmuted" }
+            else if fp?.kind == .content { reason = String(format: "Looks like the show (distance %.2f)", fp!.distance) }
+            else { reason = logoNow.map { String(format: "Logo %.0f%%", $0 * 100) } ?? "No ad markers" }
         } else if previewNow >= 0.5 {
             raw = .preview
             reason = String(format: "Promo words (%.0f%%)", previewNow * 100)
         } else if likelihood <= config.adBelow {
             raw = .ad
-            reason = "No marker; logo and score bar gone"
+            if userMutedSince != nil { reason = "You muted the TV" }
+            else if fp?.kind == .ad { reason = String(format: "Looks like an ad seen before (distance %.2f)", fp!.distance) }
+            else { reason = "No marker; logo and score bar gone" }
         } else {
             raw = .unsure
             reason = "Not enough evidence"
         }
-        let markerDriven = adMarker || previewMarker
+        let markerDriven = adMarker || previewMarker || printAd || showGone
         let dwell: Double
         switch raw {
         case _ where markerDriven: dwell = 0
@@ -250,10 +373,11 @@ public final class StatusEngine {
         dots.append(Dot(kind: .sound, level: soundState == .on ? .on : soundState == .off ? .off : .unknown,
                         confidence: soundConf, value: sound.levelDB, detail: soundDetail))
 
-        let adLevel: DotLevel = adMarker ? .on : stablePhase == .ad || (raw == .ad) ? .uncertain : .off
+        let decisiveAd = adMarker || printAd || showGone
+        let adLevel: DotLevel = decisiveAd ? .on : stablePhase == .ad || (raw == .ad) ? .uncertain : .off
         dots.append(Dot(kind: .ad, level: adLevel,
-                        confidence: adMarker ? 0.95 : abs(likelihood - 0.5) * 2, value: nil,
-                        detail: adMarker || raw == .ad ? reason : "No ad counter or Skip Ad button"))
+                        confidence: decisiveAd ? 0.9 : abs(likelihood - 0.5) * 2, value: nil,
+                        detail: decisiveAd || raw == .ad ? reason : "No ad counter or Skip Ad button"))
 
         let previewLevel: DotLevel = previewMarker ? .on : (stablePhase == .preview || previewNow >= 0.25) ? .uncertain : .off
         let previewDetail: String
@@ -285,6 +409,23 @@ public final class StatusEngine {
         dots.append(Dot(kind: .content, level: contentLevel, confidence: abs(likelihood - 0.5) * 2, value: likelihood,
                         detail: String(format: "%.0f%% likely content. ", likelihood * 100) + reason))
 
+        // What to save this frame as. Never decided by the fingerprint library, so it can't teach itself.
+        var label: FrameLabel?
+        if adMarker {
+            label = FrameLabel(kind: .ad, firm: true, source: "ad counter")
+        } else if showGone {
+            label = FrameLabel(kind: .ad, firm: true, source: "logo and score bar gone")
+        } else if userMutedSince != nil, !previewMarker {
+            // Firm only when the show's overlays agree it's gone; otherwise Sam may have muted for a phone call.
+            label = FrameLabel(kind: .ad, firm: !bothPresent && (logoNow ?? 1) < config.presentAbove, source: "you muted")
+        } else if recentUnmute, !previewMarker {
+            label = FrameLabel(kind: .content, firm: bothPresent || (!scoreBarEverSeen && (logoNow ?? 0) > config.overlaysBackAbove),
+                               source: "you unmuted")
+        } else if !previewMarker, (logoNow ?? 0) > config.overlaysBackAbove,
+                  !scoreBarEverSeen || (barNow ?? 0) > config.overlaysBackAbove, previewNow < 0.25 {
+            label = FrameLabel(kind: .content, firm: true, source: "show overlays")
+        }
+
         let active = [counter, skipAd, skipPreview, continuePrompt].compactMap { $0 }
         let shownCounter = counter
         return StatusSnapshot(
@@ -292,7 +433,8 @@ public final class StatusEngine {
             adBadgeText: shownCounter?.text,
             adSecondsRemaining: shownCounter?.remainingSeconds
                 ?? (countdownHold ? adEndsAt.map { Int(max(0, $0 - t).rounded()) } : nil),
-            activeMarkers: active, reason: reason)
+            activeMarkers: active, reason: reason, muteEvent: muteEvent, frameLabel: label, retroLabel: retro,
+            feedback: feedback, userMuted: userMutedSince != nil, corrections: corrections)
     }
 
     private func updatePhase(_ raw: StatusSnapshot.Phase, at t: Double, dwell: Double) {

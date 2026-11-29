@@ -226,16 +226,19 @@ final class StatusEngineTests: XCTestCase {
         XCTAssertNotEqual(snap.phase, .ad, "no evidence left after the countdown and grace")
     }
 
-    func testLogoAndBarLossTakesAMomentAndStaysAmber() {
+    func testLogoAndScoreBarGoneMeansAdOnSports() {
         let engine = StatusEngine()
         for i in 0..<40 { _ = engine.ingest(FrameSignals(time: Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9)) }
         var snap = engine.ingest(FrameSignals(time: 10.25, logoScore: 0.1, scoreBarScore: 0.1))
         XCTAssertEqual(snap.phase, .content, "one frame without the overlays is not enough")
         for i in 1...12 { snap = engine.ingest(FrameSignals(time: 10.25 + Double(i) * 0.25, logoScore: 0.1, scoreBarScore: 0.1)) }
-        XCTAssertNotEqual(snap.phase, .ad, "without a marker, an ad needs a longer wait")
+        XCTAssertNotEqual(snap.phase, .ad, "both overlays must be gone for a few seconds")
         for i in 13...32 { snap = engine.ingest(FrameSignals(time: 10.25 + Double(i) * 0.25, logoScore: 0.1, scoreBarScore: 0.1)) }
         XCTAssertEqual(snap.phase, .ad)
-        XCTAssertEqual(snap.dot(.ad).level, .uncertain, "an inferred ad is amber, not a confirmed ad")
+        XCTAssertEqual(snap.dot(.ad).level, .on, "live sports rule: the show's logo and score bar both gone is an ad")
+        XCTAssertTrue(snap.reason.contains("Logo and score bar gone"), snap.reason)
+        XCTAssertEqual(snap.frameLabel?.kind, .ad)
+        XCTAssertEqual(snap.frameLabel?.firm, true)
     }
 
     func testLogoLossAloneIsNotAnAd() {
@@ -295,6 +298,110 @@ final class StatusEngineTests: XCTestCase {
         XCTAssertEqual(snap.dot(.sound).level, .off)
         for i in 20..<40 { snap = engine.ingest(FrameSignals(time: Double(i) * 0.25, audioLevelDB: -30)) }
         XCTAssertEqual(snap.dot(.sound).level, .on)
+    }
+}
+
+final class LearningTests: XCTestCase {
+    /// Feeds `levels` (dBFS) at 4 per second from `start`, returning the events.
+    func feed(_ detector: inout MuteStepDetector, _ levels: [(seconds: Double, db: Double)], start: Double = 0) -> [MuteEvent] {
+        var t = start
+        var events: [MuteEvent] = []
+        for (seconds, db) in levels {
+            for _ in 0..<Int(seconds * 4) {
+                if let e = detector.update(db: db, at: t) { events.append(e) }
+                t += 0.25
+            }
+        }
+        return events
+    }
+
+    func testMuteAndUnmuteSteps() {
+        var d = MuteStepDetector()
+        let events = feed(&d, [(5, -30), (4, -66), (4, -31)])
+        XCTAssertEqual(events.map(\.change), [.muted, .unmuted])
+        XCTAssertEqual(events.first?.time ?? 0, 5, accuracy: 0.5, "time of the press, not of the detection")
+        XCTAssertEqual(events.last?.time ?? 0, 9, accuracy: 0.5)
+    }
+
+    func testShortSilenceBetweenAdsIsNotAMute() {
+        var d = MuteStepDetector()
+        XCTAssertEqual(feed(&d, [(5, -30), (0.75, -66), (5, -30)]).count, 0)
+    }
+
+    func testFadeIsNotAMute() {
+        var d = MuteStepDetector()
+        var levels: [(Double, Double)] = [(4, -30)]
+        for i in 0..<40 { levels.append((0.25, -30 - Double(i))) }  // 40 dB over 10 s
+        levels.append((4, -70))
+        XCTAssertEqual(feed(&d, levels.map { (seconds: $0.0, db: $0.1) }).count, 0)
+    }
+
+    func testStartingMutedIsNotAPress() {
+        var d = MuteStepDetector()
+        XCTAssertEqual(feed(&d, [(20, -67)]).count, 0, "Sam's clip: muted the whole time")
+    }
+
+    private func contentEngine() -> StatusEngine {
+        let engine = StatusEngine()
+        for i in 0..<40 { _ = engine.ingest(FrameSignals(time: Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9, audioLevelDB: -30)) }
+        return engine
+    }
+
+    func testMuteDuringShowIsACorrection() {
+        let engine = contentEngine()
+        var snaps: [StatusSnapshot] = []
+        for i in 0..<16 {
+            snaps.append(engine.ingest(FrameSignals(time: 10 + Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9, audioLevelDB: -66)))
+        }
+        let pressed = snaps.first { $0.muteEvent != nil }
+        XCTAssertEqual(pressed?.muteEvent?.change, .muted)
+        XCTAssertEqual(pressed?.corrections, 1)
+        XCTAssertEqual(pressed?.retroLabel?.label.kind, .ad)
+        XCTAssertEqual(pressed?.retroLabel?.label.firm, false, "logo and score bar still up: maybe a phone call, so soft")
+        XCTAssertNotNil(pressed?.feedback)
+        XCTAssertTrue(snaps.last!.userMuted)
+        XCTAssertEqual(snaps.last?.frameLabel?.kind, .ad)
+    }
+
+    func testUnmuteEndsAnInferredAd() {
+        let engine = contentEngine()
+        var snap: StatusSnapshot!
+        // Overlays gone: the sports rule calls an ad.
+        for i in 0..<30 { snap = engine.ingest(FrameSignals(time: 10 + Double(i) * 0.25, logoScore: 0.1, scoreBarScore: 0.1)) }
+        XCTAssertEqual(snap.phase, .ad)
+        engine.noteMuteChange(MuteEvent(time: 17.5, change: .unmuted, source: "test"))
+        snap = engine.ingest(FrameSignals(time: 17.5, logoScore: 0.1, scoreBarScore: 0.1))
+        XCTAssertEqual(snap.corrections, 1)
+        for i in 1...12 { snap = engine.ingest(FrameSignals(time: 17.5 + Double(i) * 0.25, logoScore: 0.1, scoreBarScore: 0.1)) }
+        XCTAssertNotEqual(snap.phase, .ad, "Sam unmuted: the app was wrong")
+        XCTAssertEqual(snap.frameLabel?.kind, .content)
+    }
+
+    func testUnmuteDoesNotOverrideAVisibleCounter() {
+        let engine = StatusEngine()
+        engine.noteMuteChange(MuteEvent(time: 0, change: .unmuted, source: "test"))
+        let badge = TextItem(text: "Ad 0:30", box: NormRect(x: 0.88, y: 0.05, width: 0.06, height: 0.03))
+        XCTAssertEqual(engine.ingest(FrameSignals(time: 0.25, markerText: [badge])).phase, .ad,
+                       "Sam may want to hear an ad; it is still an ad")
+    }
+
+    func testFirmFingerprintStreakMeansAd() {
+        let engine = contentEngine()
+        let ad = FingerprintMatch(kind: .ad, distance: 0.2, otherDistance: 0.6, firm: true)
+        var snap = engine.ingest(FrameSignals(time: 10.25, logoScore: 0.95, scoreBarScore: 0.9, fingerprint: ad))
+        XCTAssertNotEqual(snap.phase, .ad, "one match is not enough")
+        snap = engine.ingest(FrameSignals(time: 10.75, logoScore: 0.9, scoreBarScore: 0.9, fingerprint: ad))
+        XCTAssertEqual(snap.phase, .ad)
+        XCTAssertTrue(snap.reason.contains("Matches an ad"), snap.reason)
+        XCTAssertNil(snap.frameLabel.flatMap { $0.kind == .ad ? $0 : nil }, "a fingerprint match never labels frames itself")
+    }
+
+    func testSoftFingerprintOnlyNudges() {
+        let engine = contentEngine()
+        let soft = FingerprintMatch(kind: .ad, distance: 0.2, otherDistance: 0.6, firm: false)
+        var snap: StatusSnapshot!
+        for i in 0..<12 { snap = engine.ingest(FrameSignals(time: 10 + Double(i) * 0.5, logoScore: 0.95, scoreBarScore: 0.9, fingerprint: soft)) }
+        XCTAssertNotEqual(snap.dot(.ad).level, .on)
     }
 }
 
