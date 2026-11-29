@@ -22,6 +22,7 @@ import UniformTypeIdentifiers
 //   --presses LIST      pretend Sam pressed mute / unmute, e.g. "80:mute,104:unmute"
 //   --judge             ask Qwen2.5-VL-3B (on device, MLX) about the straightened TV every 2 s, waiting for each answer
 //   --save-tv DIR       save every image sent to the judge (the auto-found, straightened TV at 768 px) as PNG
+//   --save-tv-video F   write the auto-found, straightened TV (every analyzed frame, 768x432) to an .mp4 or .mov
 //   --verbose           print OCR text when it is read (full screen and corner scans), and every judge answer
 
 struct Segment: Decodable {
@@ -95,6 +96,9 @@ var presses: [MuteEvent] = (option("--presses") ?? "").split(separator: ",").com
 let pipeline = AnalysisPipeline(options: pipelineOptions, engine: StatusEngine(config: engineConfig), locator: locator,
                                 library: library)
 let useJudge = args.contains("--judge")
+let tvVideo: TVVideoWriter? = option("--save-tv-video").map { path in
+    do { return try TVVideoWriter(url: URL(fileURLWithPath: path)) } catch { fail("Could not write \(path): \(error)") }
+}
 let saveTVDir = option("--save-tv")
 if let saveTVDir { try? FileManager.default.createDirectory(atPath: saveTVDir, withIntermediateDirectories: true) }
 if useJudge {
@@ -165,6 +169,7 @@ let run = Task.detached {
             print(String(format: "  [%.1fs] TV: %@ (outline changes so far: %d)", frame.time, out.screenStatus.rawValue as NSString,
                          pipeline.locator.changes))
         }
+        if let tvVideo, let screen = out.screen, out.screenFound { tvVideo.append(screen, at: frame.time) }
         if let input = out.judgeInput, let saveTVDir {
             savePNG(input, to: "\(saveTVDir)/tv_\(String(format: "%05.1f", frame.time)).png")
         }
@@ -244,6 +249,10 @@ let run = Task.detached {
     }
 }
 await run.value
+if let tvVideo {
+    await tvVideo.finish()
+    print("Saved the TV-only video to \(option("--save-tv-video")!)")
+}
 
 print("\nPhase changes:")
 for e in pipeline.engine.events { print(String(format: "  %6.1fs  %@", e.time, e.message as NSString)) }
