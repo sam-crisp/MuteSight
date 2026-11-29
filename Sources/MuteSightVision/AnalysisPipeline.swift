@@ -43,8 +43,11 @@ enum GrayRenderer {
 /// Runs every detector on each frame and feeds the status engine.
 public final class AnalysisPipeline {
     public struct Options: Sendable {
-        /// Run OCR at most this often (seconds). OCR is the slowest step.
-        public var ocrInterval = 1.0
+        /// Run full-screen OCR at most this often (seconds). It only feeds backup cues (promo words, game clock);
+        /// the corner marker scan runs every frame.
+        public var ocrInterval = 2.0
+        /// Read the corners for ad counters and Skip / Continue buttons.
+        public var scanMarkers = true
         /// Size of the straightened screen used for OCR and the preview.
         public var screenSize = CGSize(width: 1920, height: 1080)
         /// Size of the grayscale image used by the logo and score bar detectors.
@@ -60,6 +63,8 @@ public final class AnalysisPipeline {
         public var screenFound: Bool
         public var logo: OverlayDetector.Result
         public var scoreBar: OverlayDetector.Result
+        /// Corners the marker scanner read this frame.
+        public var scannedZones: [ScreenZone]
         public var processingSeconds: Double
     }
 
@@ -69,6 +74,7 @@ public final class AnalysisPipeline {
     public let logos = OverlayDetector(regions: OverlayDetector.Region.logoCorners)
     public let scoreBars = OverlayDetector(regions: OverlayDetector.Region.scoreBars)
     public let textReader = TextReader()
+    public let markerScanner: MarkerScanner
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var lastOCR = -Double.infinity
     private var lastPhase: StatusSnapshot.Phase = .unsure
@@ -77,6 +83,7 @@ public final class AnalysisPipeline {
         self.options = options
         self.engine = engine
         self.locator = locator
+        self.markerScanner = MarkerScanner()
     }
 
     public func process(_ frame: AnalysisFrame) -> Output {
@@ -88,6 +95,16 @@ public final class AnalysisPipeline {
         var logo = OverlayDetector.Result(scores: [:], maskFractions: [:])
         var bar = OverlayDetector.Result(scores: [:], maskFractions: [:])
         var text: [TextItem]?
+        var markerText: [TextItem]?
+        var zones: [ScreenZone] = []
+        if options.scanMarkers {
+            // Straighten again at the scanner's larger size, straight from the camera frame, so corner text keeps
+            // all the detail the camera captured. Core Image only renders the corners that are cut out.
+            let zoomed = locator.rectify(frame.image, quad: quad, size: markerScanner.renderSize)
+            let scan = markerScanner.scan(zoomed, at: frame.time)
+            markerText = scan.items
+            zones = scan.zones
+        }
         if let cgScreen {
             let gray = GrayRenderer.render(cgScreen, width: options.overlaySize.width, height: options.overlaySize.height)
             // Don't learn overlays during an ad: the streaming "Ad" badge would be learned as a logo.
@@ -100,11 +117,11 @@ public final class AnalysisPipeline {
             }
         }
 
-        let signals = FrameSignals(time: frame.time, text: text, logoScore: logo.best,
+        let signals = FrameSignals(time: frame.time, text: text, markerText: markerText, logoScore: logo.best,
                                    scoreBarScore: bar.best, audioLevelDB: frame.audioLevelDB)
         let snapshot = engine.ingest(signals)
         lastPhase = snapshot.phase
         return Output(snapshot: snapshot, signals: signals, screen: cgScreen, screenFound: quad != nil,
-                      logo: logo, scoreBar: bar, processingSeconds: Date().timeIntervalSince(started))
+                      logo: logo, scoreBar: bar, scannedZones: zones, processingSeconds: Date().timeIntervalSince(started))
     }
 }

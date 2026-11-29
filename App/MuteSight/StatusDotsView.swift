@@ -17,6 +17,12 @@ struct StatusDotsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if let s = snapshot, !s.reason.isEmpty {
+                Text(s.reason)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
             ForEach(DotKind.allCases, id: \.self) { kind in
                 DotRow(kind: kind, dot: snapshot?.dot(kind), expanded: expanded == kind)
                     .contentShape(Rectangle())

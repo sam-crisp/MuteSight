@@ -118,7 +118,7 @@ public enum ScreenTextParser {
     }
 
     /// "2:30" → 150. Ignores clock-like strings longer than an hour.
-    static func countdownSeconds(_ text: String) -> Int? {
+    public static func countdownSeconds(_ text: String) -> Int? {
         guard let m = captures(text, #"(?<![\d:])(\d{1,2}):([0-5]\d)(?![\d:])"#), m.count == 2,
               let minutes = Int(m[0]), let seconds = Int(m[1]), minutes < 60 else { return nil }
         return minutes * 60 + seconds

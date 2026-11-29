@@ -16,7 +16,7 @@ import UniformTypeIdentifiers
 //   --crop x,y,w,h      manual TV crop, normalized, top-left origin (skips automatic screen detection)
 //   --start S           seconds into the clip to start
 //   --snapshots DIR     save the straightened screen once per 5 s, to check the crop
-//   --verbose           print OCR text when it is read
+//   --verbose           print OCR text when it is read (full screen and corner scans)
 
 struct Segment: Decodable {
     var start: Double
@@ -89,7 +89,7 @@ func savePNG(_ image: CGImage, to path: String) {
     CGImageDestinationFinalize(dest)
 }
 
-print("time   phase    content  snd ad  prv brk spt net  logo  bar   audio  badge")
+print("time   phase    content  snd ad  prv brk spt net  logo  bar   audio  why")
 var lastPrintedSecond = -1
 var scored = 0
 var agreed = 0
@@ -98,6 +98,7 @@ var processing: [Double] = []
 var soundScored = 0
 var soundAgreed = 0
 var lastSnapshotAt = -Double.infinity
+var markerSeconds: [MarkerKind: Set<Int>] = [:]
 
 let done = DispatchSemaphore(value: 0)
 Task.detached {
@@ -105,9 +106,14 @@ Task.detached {
         let out = pipeline.process(frame)
         processing.append(out.processingSeconds)
         let s = out.snapshot
+        for m in s.activeMarkers { markerSeconds[m.kind, default: []].insert(Int(s.time)) }
 
         if verbose, let text = out.signals.text, !text.isEmpty {
             print(String(format: "  [%.1fs] OCR: ", s.time) + text.map(\.text).joined(separator: " | "))
+        }
+        if verbose, let text = out.signals.markerText, !text.isEmpty {
+            let zones = out.scannedZones.map(\.rawValue).joined(separator: ",")
+            print(String(format: "  [%.1fs] corners (%@): ", s.time, zones as NSString) + text.map(\.text).joined(separator: " | "))
         }
         if let snapshotDir, let screen = out.screen, s.time - lastSnapshotAt >= 5 {
             lastSnapshotAt = s.time
@@ -122,9 +128,8 @@ Task.detached {
         let logo = out.signals.logoScore.map { String(format: "%.2f", $0) } ?? "  - "
         let bar = out.signals.scoreBarScore.map { String(format: "%.2f", $0) } ?? "  - "
         let audio = out.signals.audioLevelDB.map { String(format: "%4.0f", $0) } ?? "   -"
-        let badge = s.adBadgeText.map { "\"\($0)\"" } ?? ""
         print(String(format: "%5.1f  %-8@ %5.0f%%   ", s.time, s.phase.rawValue as NSString, s.contentLikelihood * 100)
-              + dots + "  \(logo)  \(bar)  \(audio)  \(badge)" + (out.screenFound ? "" : "  (no TV found)"))
+              + dots + "  \(logo)  \(bar)  \(audio)  \(s.reason)" + (out.screenFound ? "" : "  (no TV found)"))
 
         if let labels, let truth = labels.segments.first(where: { s.time >= $0.start && s.time < $0.end }) {
             let tol = labels.tolerance ?? 2
@@ -154,6 +159,13 @@ done.wait()
 
 print("\nPhase changes:")
 for e in pipeline.engine.events { print(String(format: "  %6.1fs  %@", e.time, e.message as NSString)) }
+
+print("\nMarkers seen (seconds of the clip):")
+if markerSeconds.isEmpty { print("  none") }
+for kind in MarkerKind.allCases {
+    guard let secs = markerSeconds[kind]?.sorted(), let first = secs.first, let last = secs.last else { continue }
+    print("  \(kind.rawValue): \(secs.count) s, from \(first)s to \(last)s")
+}
 
 let sorted = processing.sorted()
 if !sorted.isEmpty {

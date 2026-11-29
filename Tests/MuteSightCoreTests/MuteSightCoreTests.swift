@@ -60,6 +60,70 @@ final class ScreenTextParserTests: XCTestCase {
     }
 }
 
+final class MarkerParserTests: XCTestCase {
+    func item(_ text: String, x: Double, y: Double, w: Double = 0.08, h: Double = 0.03) -> TextItem {
+        TextItem(text: text, box: NormRect(x: x, y: y, width: w, height: h))
+    }
+
+    func kinds(_ items: [TextItem], hint: NormRect? = nil) -> [MarkerKind] {
+        MarkerParser.parse(items, counterHint: hint).map(\.kind)
+    }
+
+    func testAdCounters() {
+        XCTAssertEqual(kinds([item("Ad 2:30", x: 0.88, y: 0.05)]), [.adCounter])
+        XCTAssertEqual(kinds([item("Ad 1 of 3", x: 0.03, y: 0.9)]), [.adCounter])
+        XCTAssertEqual(kinds([item("Ad 2/4 · 0:15", x: 0.03, y: 0.05)]), [.adCounter])
+        XCTAssertEqual(kinds([item("Ads 1:45", x: 0.85, y: 0.05)]), [.adCounter])
+        XCTAssertEqual(kinds([item("Sponsored", x: 0.03, y: 0.9)]), [.adCounter])
+        XCTAssertEqual(kinds([item("Your show will resume in 0:42", x: 0.7, y: 0.05, w: 0.25)]), [.adCounter])
+        XCTAssertEqual(kinds([item("Commercial break", x: 0.75, y: 0.05, w: 0.2)]), [.adCounter])
+    }
+
+    func testCounterReadsCountdownAndPosition() {
+        let m = MarkerParser.parse([item("Ad 1 of 3", x: 0.03, y: 0.9), item("0:24", x: 0.12, y: 0.9, w: 0.04)])
+        XCTAssertEqual(m.first?.adIndex, 1)
+        XCTAssertEqual(m.first?.adCount, 3)
+        XCTAssertEqual(m.first?.remainingSeconds, 24)
+    }
+
+    func testCounterLookalikesAreIgnored() {
+        XCTAssertEqual(kinds([item("Adam Smith", x: 0.88, y: 0.05)]), [])
+        XCTAssertEqual(kinds([item("Ad-free plan", x: 0.88, y: 0.05)]), [])
+        XCTAssertEqual(kinds([item("Ad", x: 0.45, y: 0.45)]), [], "an \"Ad\" in the middle of the picture is not a counter")
+        XCTAssertEqual(kinds([item("ADVENTURE TIME", x: 0.03, y: 0.05)]), [])
+    }
+
+    func testSkipButtons() {
+        XCTAssertEqual(kinds([item("Skip Ad", x: 0.85, y: 0.85)]), [.skipAd])
+        XCTAssertEqual(kinds([item("Skip Ads", x: 0.85, y: 0.85)]), [.skipAd])
+        XCTAssertEqual(kinds([item("Skip ›", x: 0.85, y: 0.85)]), [.skipAd])
+        XCTAssertEqual(kinds([item("Skip Intro", x: 0.85, y: 0.85)]), [.skipPreview])
+        XCTAssertEqual(kinds([item("SKIP RECAP", x: 0.85, y: 0.85)]), [.skipPreview])
+        XCTAssertEqual(kinds([item("Skip Credits", x: 0.85, y: 0.85)]), [.skipPreview])
+        XCTAssertEqual(kinds([item("Skip to the end of the line", x: 0.3, y: 0.5, w: 0.4)]), [])
+    }
+
+    func testContinuePrompts() {
+        XCTAssertEqual(kinds([item("Next Episode", x: 0.85, y: 0.85)]), [.continuePrompt])
+        XCTAssertEqual(kinds([item("Up Next", x: 0.7, y: 0.7)]), [.continuePrompt])
+        XCTAssertEqual(kinds([item("Are you still watching?", x: 0.3, y: 0.4, w: 0.4)]), [.continuePrompt])
+        XCTAssertEqual(kinds([item("Continue Watching", x: 0.4, y: 0.8, w: 0.2)]), [.continuePrompt])
+    }
+
+    func testBareCountdownOnlyAtTheCounterSpot() {
+        let spot = NormRect(x: 0.88, y: 0.05, width: 0.06, height: 0.03)
+        XCTAssertEqual(kinds([item("2:15", x: 0.885, y: 0.052)]), [])
+        XCTAssertEqual(kinds([item("2:15", x: 0.885, y: 0.052)], hint: spot), [.adCounter])
+        XCTAssertEqual(kinds([item("2:15", x: 0.05, y: 0.9)], hint: spot), [])
+    }
+
+    func testZones() {
+        XCTAssertEqual(ScreenZone.containing(NormRect(x: 0.88, y: 0.05, width: 0.06, height: 0.03)), .topRight)
+        XCTAssertEqual(ScreenZone.containing(NormRect(x: 0.03, y: 0.9, width: 0.08, height: 0.03)), .bottomLeft)
+        XCTAssertNil(ScreenZone.containing(NormRect(x: 0.45, y: 0.45, width: 0.1, height: 0.1)))
+    }
+}
+
 final class OverlayDetectorTests: XCTestCase {
     /// Random "moving picture" with an optional bright logo box in the top-left corner.
     func frame(seed: inout UInt64, logo: Bool) -> GrayImage {
@@ -161,13 +225,57 @@ final class StatusEngineTests: XCTestCase {
         XCTAssertNotEqual(snap.phase, .ad, "no evidence left after the countdown and grace")
     }
 
-    func testLogoLossAloneTakesAMoment() {
+    func testLogoAndBarLossTakesAMomentAndStaysAmber() {
+        let engine = StatusEngine()
+        for i in 0..<40 { _ = engine.ingest(FrameSignals(time: Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9)) }
+        var snap = engine.ingest(FrameSignals(time: 10.25, logoScore: 0.1, scoreBarScore: 0.1))
+        XCTAssertEqual(snap.phase, .content, "one frame without the overlays is not enough")
+        for i in 1...12 { snap = engine.ingest(FrameSignals(time: 10.25 + Double(i) * 0.25, logoScore: 0.1, scoreBarScore: 0.1)) }
+        XCTAssertNotEqual(snap.phase, .ad, "without a marker, an ad needs a longer wait")
+        for i in 13...32 { snap = engine.ingest(FrameSignals(time: 10.25 + Double(i) * 0.25, logoScore: 0.1, scoreBarScore: 0.1)) }
+        XCTAssertEqual(snap.phase, .ad)
+        XCTAssertEqual(snap.dot(.ad).level, .uncertain, "an inferred ad is amber, not a confirmed ad")
+    }
+
+    func testLogoLossAloneIsNotAnAd() {
         let engine = StatusEngine()
         for i in 0..<40 { _ = engine.ingest(FrameSignals(time: Double(i) * 0.25, logoScore: 0.95)) }
-        var snap = engine.ingest(FrameSignals(time: 10.25, logoScore: 0.1))
-        XCTAssertEqual(snap.phase, .content, "one frame without the logo is not enough")
-        for i in 1...16 { snap = engine.ingest(FrameSignals(time: 10.25 + Double(i) * 0.25, logoScore: 0.1)) }
+        var snap: StatusSnapshot!
+        for i in 1...40 { snap = engine.ingest(FrameSignals(time: 10 + Double(i) * 0.25, logoScore: 0.1)) }
+        XCTAssertNotEqual(snap.phase, .ad, "a missing logo alone is backup evidence only")
+    }
+
+    func testCounterFromCornerScanWins() {
+        let engine = StatusEngine()
+        for i in 0..<40 { _ = engine.ingest(FrameSignals(time: Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9)) }
+        // Logo still on screen (some services keep the network bug during ads); the counter alone decides.
+        let counter = TextItem(text: "Ad 1 of 2", box: NormRect(x: 0.03, y: 0.9, width: 0.08, height: 0.03))
+        let snap = engine.ingest(FrameSignals(time: 10.25, markerText: [counter], logoScore: 0.95, scoreBarScore: 0.9))
         XCTAssertEqual(snap.phase, .ad)
+        XCTAssertEqual(snap.dot(.ad).level, .on)
+        XCTAssertEqual(snap.activeMarkers.first?.adCount, 2)
+        XCTAssertTrue(snap.reason.contains("Ad counter"))
+    }
+
+    func testSkipIntroMeansPreview() {
+        let engine = StatusEngine()
+        for i in 0..<40 { _ = engine.ingest(FrameSignals(time: Double(i) * 0.25, logoScore: 0.95)) }
+        let skip = TextItem(text: "Skip Intro", box: NormRect(x: 0.82, y: 0.85, width: 0.1, height: 0.04))
+        var snap = engine.ingest(FrameSignals(time: 10.25, markerText: [skip], logoScore: 0.95))
+        XCTAssertEqual(snap.phase, .preview)
+        XCTAssertEqual(snap.dot(.preview).level, .on)
+        XCTAssertNotEqual(snap.dot(.ad).level, .on)
+        // Button gone: back to content after the hold and a short dwell.
+        for i in 1...30 { snap = engine.ingest(FrameSignals(time: 10.25 + Double(i) * 0.25, markerText: [], logoScore: 0.95)) }
+        XCTAssertEqual(snap.phase, .content)
+    }
+
+    func testSkipAdButtonMeansAd() {
+        let engine = StatusEngine()
+        let skip = TextItem(text: "Skip Ad", box: NormRect(x: 0.85, y: 0.82, width: 0.08, height: 0.04))
+        let snap = engine.ingest(FrameSignals(time: 0, markerText: [skip]))
+        XCTAssertEqual(snap.phase, .ad)
+        XCTAssertEqual(snap.dot(.ad).level, .on)
     }
 
     func testNoEvidenceStaysUnsureNotAd() {
