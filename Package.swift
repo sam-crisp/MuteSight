@@ -28,6 +28,7 @@ let package = Package(
             name: "MuteSightJudge",
             dependencies: [
                 "MuteSightCore",
+                "MuteSightVision",
                 .product(name: "MLXVLM", package: "mlx-swift-lm"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),

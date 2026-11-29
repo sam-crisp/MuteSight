@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import MuteSightCore
+import MuteSightJudge
 import MuteSightVision
 import UniformTypeIdentifiers
 
@@ -19,7 +20,9 @@ import UniformTypeIdentifiers
 //   --library DIR       load the fingerprint library from DIR first and save it back at the end
 //   --no-markers        ignore ad counters and Skip / Continue buttons (to test the other signals)
 //   --presses LIST      pretend Sam pressed mute / unmute, e.g. "80:mute,104:unmute"
-//   --verbose           print OCR text when it is read (full screen and corner scans)
+//   --judge             ask Qwen2.5-VL-3B (on device, MLX) about the straightened TV every 2 s, waiting for each answer
+//   --save-tv DIR       save every image sent to the judge (the auto-found, straightened TV at 768 px) as PNG
+//   --verbose           print OCR text when it is read (full screen and corner scans), and every judge answer
 
 struct Segment: Decodable {
     var start: Double
@@ -91,6 +94,17 @@ var presses: [MuteEvent] = (option("--presses") ?? "").split(separator: ",").com
 }
 let pipeline = AnalysisPipeline(options: pipelineOptions, engine: StatusEngine(config: engineConfig), locator: locator,
                                 library: library)
+let useJudge = args.contains("--judge")
+let saveTVDir = option("--save-tv")
+if let saveTVDir { try? FileManager.default.createDirectory(atPath: saveTVDir, withIntermediateDirectories: true) }
+if useJudge {
+    let judge = QwenJudge()
+    let loadStarted = Date()
+    // Top-level await keeps the main thread free: model downloads report progress on the main actor.
+    do { try await judge.load() } catch { fail("Could not load \(QwenJudge.modelID): \(error)") }
+    print(String(format: "Judge: %@ loaded in %.1f s", QwenJudge.modelID as NSString, Date().timeIntervalSince(loadStarted)))
+    pipeline.judge = judge
+}
 let source = VideoFileSource(url: URL(fileURLWithPath: path), fps: fps, realtime: false,
                              startAt: option("--start").flatMap(Double.init) ?? 0)
 
@@ -122,15 +136,57 @@ var lastSnapshotAt = -Double.infinity
 var nearestAdBy: [String: [Double]] = [:]
 var nearestContentBy: [String: [Double]] = [:]
 var markerSeconds: [MarkerKind: Set<Int>] = [:]
+var judgeSeconds: [Double] = []
+var judgeScored = 0
+var judgeAgreed = 0
+var judgeMisses: [String] = []
+var judgeErrors = 0
+var lastScreenStatus: ScreenLocator.Status?
+var lastJudgeVerdictTime: Double?
 
-let done = DispatchSemaphore(value: 0)
-Task.detached {
+/// Same scoring rules as the phase: skip the warm-up and the seconds near a boundary.
+func truthLabel(at t: Double) -> String? {
+    guard let labels, t >= (labels.warmup ?? 8),
+          let truth = labels.segments.first(where: { t >= $0.start && t < $0.end }) else { return nil }
+    let tol = labels.tolerance ?? 2
+    if labels.segments.contains(where: { abs(t - $0.start) < tol || abs(t - $0.end) < tol }) { return nil }
+    return truth.label
+}
+
+let run = Task.detached {
     for await frame in source.frames() {
         while let p = presses.first, p.time <= frame.time {
             pipeline.engine.noteMuteChange(p)
             presses.removeFirst()
         }
-        let out = pipeline.process(frame)
+        let out = useJudge ? await pipeline.processAwaitingJudge(frame) : pipeline.process(frame)
+        if out.screenStatus != lastScreenStatus {
+            lastScreenStatus = out.screenStatus
+            print(String(format: "  [%.1fs] TV: %@ (outline changes so far: %d)", frame.time, out.screenStatus.rawValue as NSString,
+                         pipeline.locator.changes))
+        }
+        if let input = out.judgeInput, let saveTVDir {
+            savePNG(input, to: "\(saveTVDir)/tv_\(String(format: "%05.1f", frame.time)).png")
+        }
+        if let v = out.latestVerdict, v.time != lastJudgeVerdictTime {
+            lastJudgeVerdictTime = v.time
+            judgeSeconds.append(v.seconds)
+            if let truth = truthLabel(at: v.time) {
+                judgeScored += 1
+                let said = v.label == .program ? "content" : v.label == .promo ? "preview" : "ad"
+                if said == truth { judgeAgreed += 1 } else {
+                    judgeMisses.append(String(format: "%.1fs: expected %@, model said %@ (%@)", v.time, truth as NSString,
+                                              v.label.rawValue as NSString, String(v.clues.prefix(80)) as NSString))
+                }
+            }
+            if verbose {
+                print(String(format: "  [%.1fs] judge %.2fs: %@ %.0f%% %@", v.time, v.seconds, v.label.rawValue as NSString,
+                             v.confidence * 100, v.clues as NSString))
+            }
+        } else if useJudge, out.judgeInput != nil, let e = out.judgeError {
+            judgeErrors += 1
+            print(String(format: "  [%.1fs] judge error: %@", frame.time, e as NSString))
+        }
         processing.append(out.processingSeconds)
         let s = out.snapshot
         if let f = s.feedback { print(String(format: "  [%.1fs] ", s.time) + f) }
@@ -161,7 +217,8 @@ Task.detached {
         let bar = out.signals.scoreBarScore.map { String(format: "%.2f", $0) } ?? "  - "
         let audio = out.signals.audioLevelDB.map { String(format: "%4.0f", $0) } ?? "   -"
         print(String(format: "%5.1f  %-8@ %5.0f%%   ", s.time, s.phase.rawValue as NSString, s.contentLikelihood * 100)
-              + dots + "  \(logo)  \(bar)  \(audio)  \(s.reason)" + (out.screenFound ? "" : "  (no TV found)"))
+              + dots + "  \(logo)  \(bar)  \(audio)  \(s.reason)" + (out.screenFound ? "" : "  (no TV found)")
+              + (verbose ? "  [logo " + out.logo.scores.sorted { $0.key < $1.key }.map { "\($0.key) \(String(format: "%.2f", $0.value))" }.joined(separator: ", ") + "]" : ""))
 
         if let labels, let truth = labels.segments.first(where: { s.time >= $0.start && s.time < $0.end }) {
             let tol = labels.tolerance ?? 2
@@ -185,9 +242,8 @@ Task.detached {
             }
         }
     }
-    done.signal()
 }
-done.wait()
+await run.value
 
 print("\nPhase changes:")
 for e in pipeline.engine.events { print(String(format: "  %6.1fs  %@", e.time, e.message as NSString)) }
@@ -216,6 +272,20 @@ if !sorted.isEmpty {
     print(String(format: "\nProcessing per frame: median %.0f ms, p95 %.0f ms (%d frames)",
                  sorted[sorted.count / 2] * 1000, sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))] * 1000, sorted.count))
 }
+
+if useJudge {
+    let js = judgeSeconds.dropFirst().sorted()  // the first call includes warm-up
+    if !js.isEmpty {
+        print(String(format: "\nJudge: %d answers, %d errors; seconds per call median %.2f, p95 %.2f",
+                     judgeSeconds.count, judgeErrors, js[js.count / 2], js[min(js.count - 1, Int(Double(js.count) * 0.95))]))
+    }
+    if judgeScored > 0 {
+        print(String(format: "Judge alone vs labels: %d of %d answers (%.0f%%)", judgeAgreed, judgeScored,
+                     Double(judgeAgreed) / Double(judgeScored) * 100))
+        for m in judgeMisses.prefix(20) { print("  " + m) }
+    }
+}
+print("TV outline: \(pipeline.locator.status.rawValue), replaced \(pipeline.locator.changes) time(s)")
 
 if labels != nil {
     let accuracy = scored > 0 ? Double(agreed) / Double(scored) : 0
