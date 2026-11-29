@@ -211,7 +211,8 @@ final class StatusEngineTests: XCTestCase {
     func testShowReturningEndsTheHoldEarly() {
         let engine = engineInAdBreak()
         var snap: StatusSnapshot!
-        for i in 0..<24 { snap = engine.ingest(FrameSignals(time: 20 + Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9)) }
+        // Smoothed overlays cross 0.75 at about 21.75 s, must stay back 3 s (24.75 s), then content needs its 1.5 s dwell.
+        for i in 0..<32 { snap = engine.ingest(FrameSignals(time: 20 + Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9)) }
         XCTAssertEqual(snap.phase, .content, "logo and score bar back means the show is back")
     }
 
