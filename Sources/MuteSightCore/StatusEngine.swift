@@ -113,9 +113,9 @@ public final class StatusEngine {
         public var sportsTextWeight = 0.5
         /// Set false to ignore ad counters and Skip / Continue buttons (to test the other signals on a clip).
         public var useMarkers = true
-        /// Live sports rule: logo and score bar both below this for `showGoneSeconds` means an ad, if both were on
+        /// Live sports rule (show reads ~1.0 with the new presence score, ads ~0.5): logo and score bar both below this for `showGoneSeconds` means an ad, if both were on
         /// screen within `showSeenWithinSeconds`. Stops after `showGoneMaxSeconds` (game over, channel changed).
-        public var showGoneBelow = 0.35
+        public var showGoneBelow = 0.65
         public var showGoneSeconds = 3.0
         public var showSeenWithinSeconds = 600.0
         public var showGoneMaxSeconds = 300.0
