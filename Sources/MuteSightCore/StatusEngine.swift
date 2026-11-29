@@ -44,9 +44,25 @@ public struct StatusSnapshot: Equatable, Sendable {
     /// 0...1 likelihood that the content Sam wants unmuted is on screen.
     public var contentLikelihood: Double
     public var phase: Phase
-    /// The latest ad badge, if one is on screen.
+    /// The latest ad counter text, if one is on screen.
     public var adBadgeText: String?
     public var adSecondsRemaining: Int?
+    /// Markers currently driving the state (ad counter, Skip buttons, Continue prompts).
+    public var activeMarkers: [Marker] = []
+    /// One line on what decided the phase, for the UI and the replay log.
+    public var reason: String = ""
+    /// Sam muted or unmuted the TV on this frame.
+    public var muteEvent: MuteEvent?
+    /// What this frame should be saved as in the fingerprint library (never decided by the library itself).
+    public var frameLabel: FrameLabel?
+    /// Earlier frames to label too, after a press.
+    public var retroLabel: RetroLabel?
+    /// What the app learned from a press on this frame, in words.
+    public var feedback: String?
+    /// Sam has the TV muted (as far as the app can tell).
+    public var userMuted = false
+    /// Presses so far that told the app it was wrong.
+    public var corrections = 0
 
     public enum Phase: String, Codable, Sendable { case content, ad, preview, unsure }
 
@@ -61,31 +77,59 @@ public struct StatusEvent: Equatable, Sendable {
 
 /// Fuses all signals into the seven status dots. Pure logic: feed it `FrameSignals`, get a `StatusSnapshot`.
 ///
-/// Design notes:
-/// - Fails toward "content": with no evidence, likelihood sits a little above 50%, so a later auto-mute stays off.
-/// - Every cue decays over a few seconds, so one bad OCR read or one dark frame can't flip the state.
-/// - The streaming "Ad" badge is decisive; logo and score bar are strong; text cues are supporting evidence.
+/// Marker-first design (Sam's direction after testing on the TV):
+/// - The player's own graphics decide: an ad counter or "Skip Ad" means ad; "Skip Intro/Recap/Preview" or a
+///   "Continue Watching / Next Episode" prompt means preview. These act immediately.
+/// - An ad counter with a countdown holds the ad state until it runs out, even when OCR misses a read or an end
+///   card covers the counter. The hold ends early only when the show's logo and score bar are back for a few seconds.
+/// - Logo, score bar and on-screen words are backup evidence. Without a marker they can only suggest an ad
+///   (amber), after a longer wait.
+/// - Fails toward "content": with no evidence, likelihood sits a little above 50%.
 public final class StatusEngine {
     public struct Config: Sendable {
-        /// Seconds an "Ad" badge counts after it was last read (OCR runs about once a second).
-        public var badgeHoldSeconds = 3.0
+        /// Seconds a marker counts after it was last read.
+        public var markerHoldSeconds = 3.0
+        public var previewMarkerHoldSeconds = 4.0
+        /// After a countdown, stay on ad until it expires plus this grace.
+        public var countdownGraceSeconds = 2.0
+        /// Logo (and score bar, if learned) above this, for `overlaysBackSeconds`, ends a countdown hold early.
+        public var overlaysBackAbove = 0.75
+        public var overlaysBackSeconds = 3.0
+        /// Without a marker, how long the backup evidence must point to an ad before the phase changes.
+        public var inferredAdDwellSeconds = 4.0
         /// Smoothing time constants, seconds.
         public var overlayTau = 1.2
         public var textTau = 3.0
-        /// After a badge shows a countdown, keep treating the screen as an ad until the countdown runs out (plus this
-        /// grace), even if the badge isn't read or an end card hides it. Cleared early when the show's overlays return.
-        public var countdownGraceSeconds = 2.0
-        /// Logo (and score bar, if one was learned) above this means the show is clearly back, ending a countdown hold.
-        public var overlaysBackAbove = 0.75
         /// Overlay score above which the logo / score bar counts as present.
         public var presentAbove = 0.5
         /// Weights in the content-likelihood score (log-odds).
         public var prior = 0.6
-        public var badgeWeight = -6.0
-        public var logoWeight = 2.4
-        public var scoreBarWeight = 1.8
-        public var previewWeight = -2.2
-        public var adTextWeight = -1.0
+        public var adMarkerWeight = -6.0
+        public var previewMarkerWeight = -3.0
+        public var logoWeight = 1.2
+        public var scoreBarWeight = 0.9
+        public var previewWordsWeight = -1.5
+        public var adWordsWeight = -0.6
+        public var sportsTextWeight = 0.5
+        /// Set false to ignore ad counters and Skip / Continue buttons (to test the other signals on a clip).
+        public var useMarkers = true
+        /// Live sports rule (show reads ~1.0 with the new presence score, ads ~0.5): logo and score bar both below this for `showGoneSeconds` means an ad, if both were on
+        /// screen within `showSeenWithinSeconds`. Stops after `showGoneMaxSeconds` (game over, channel changed).
+        public var showGoneBelow = 0.65
+        public var showGoneSeconds = 3.0
+        public var showSeenWithinSeconds = 600.0
+        public var showGoneMaxSeconds = 300.0
+        /// Sam's presses. Muting pulls toward ad; unmuting pulls toward content and pauses the inferred-ad rules.
+        public var userMuteWeight = -2.0
+        public var userUnmuteWeight = 3.0
+        public var userUnmuteSeconds = 30.0
+        /// A mute also labels this many seconds before it (Sam presses a little after the ad starts).
+        public var retroSeconds = 10.0
+        /// Fingerprint library matches.
+        public var fingerprintAdWeight = -2.5
+        public var fingerprintContentWeight = 2.0
+        /// A firm ad match decides once this many fingerprinted frames in a row match ads.
+        public var fingerprintStreak = 2
         /// Likelihood thresholds for the overall phase.
         public var contentAbove = 0.65
         public var adBelow = 0.35
@@ -97,16 +141,27 @@ public final class StatusEngine {
 
     private var logo = TimeSmoother(timeConstant: 1.2)
     private var scoreBar = TimeSmoother(timeConstant: 1.2)
-    private var preview = TimeSmoother(timeConstant: 3)
-    private var adText = TimeSmoother(timeConstant: 3)
-    private var lastBadge: (time: Double, badge: AdBadge)?
-    /// When the last countdown said the ad break ends.
+    private var previewWords = TimeSmoother(timeConstant: 3)
+    private var adWords = TimeSmoother(timeConstant: 3)
+    private var lastMarker: [MarkerKind: (time: Double, marker: Marker)] = [:]
+    /// Where the ad counter was last seen; a bare countdown there counts as the counter.
+    private var counterSpot: (time: Double, box: NormRect)?
     private var adEndsAt: Double?
+    private var overlaysBackSince: Double?
     private var lastSportsTextAt: Double?
     private var logoEverSeen = false
     private var scoreBarEverSeen = false
     private var sound = SoundEstimator()
     private var breakTimer = BreakTimer()
+    private var muteDetector = MuteStepDetector()
+    private var pendingMuteEvents: [MuteEvent] = []
+    private var userMutedSince: Double?
+    private var lastUnmuteAt: Double?
+    private var corrections = 0
+    private var showGoneSince: Double?
+    private var lastShowSeenAt: Double?
+    private var lastFingerprint: (time: Double, match: FingerprintMatch?)?
+    private var adPrintStreak = 0
     private var phaseCandidate: (phase: StatusSnapshot.Phase, since: Double)?
     private var stablePhase: StatusSnapshot.Phase = .unsure
 
@@ -114,12 +169,20 @@ public final class StatusEngine {
         self.config = config
         logo = TimeSmoother(timeConstant: config.overlayTau)
         scoreBar = TimeSmoother(timeConstant: config.overlayTau)
-        preview = TimeSmoother(timeConstant: config.textTau)
-        adText = TimeSmoother(timeConstant: config.textTau)
+        previewWords = TimeSmoother(timeConstant: config.textTau)
+        adWords = TimeSmoother(timeConstant: config.textTau)
+    }
+
+    /// A mute change reported by something other than the mic (the TV's own API, later). Applied on the next frame.
+    public func noteMuteChange(_ event: MuteEvent) {
+        pendingMuteEvents.append(event)
     }
 
     public func ingest(_ s: FrameSignals) -> StatusSnapshot {
         let t = s.time
+        var muteEvent: MuteEvent?
+        var retro: RetroLabel?
+        var feedback: String?
 
         // 1. Update cues.
         if let l = s.logoScore {
@@ -130,98 +193,213 @@ public final class StatusEngine {
             scoreBar.update(b, at: t)
             if b > config.presentAbove { scoreBarEverSeen = true }
         }
-        if let items = s.text {
-            let hint = lastBadge.flatMap { t - $0.time < 30 ? $0.badge.box : nil }
-            let cues = ScreenTextParser.parse(items, badgeHint: hint)
-            if let badge = cues.adBadge {
-                lastBadge = (t, badge)
-                if let left = badge.remainingSeconds { adEndsAt = t + Double(left) }
+        if config.useMarkers, s.text != nil || s.markerText != nil {
+            let hint = counterSpot.flatMap { t - $0.time < 60 ? $0.box : nil }
+            for m in MarkerParser.parse((s.markerText ?? []) + (s.text ?? []), counterHint: hint) {
+                lastMarker[m.kind] = (t, m)
+                if m.kind == .adCounter {
+                    counterSpot = (t, m.box)
+                    if let left = m.remainingSeconds { adEndsAt = t + Double(left) }
+                }
             }
-            preview.update(cues.previewScore, at: t)
-            adText.update(cues.adTextScore, at: t)
+        }
+        if let items = s.text {
+            let cues = ScreenTextParser.parse(items)
+            previewWords.update(cues.previewScore, at: t)
+            adWords.update(cues.adTextScore, at: t)
             if cues.looksLikeSportsScoreBar { lastSportsTextAt = t }
             breakTimer.observeGameClock(cues.gameClock, at: t)
         } else {
-            // Let text cues decay between OCR runs.
-            if let p = preview.value { preview.update(p * 0.98, at: t) }
-            if let a = adText.value { adText.update(a * 0.98, at: t) }
+            if let p = previewWords.value { previewWords.update(p * 0.98, at: t) }
+            if let a = adWords.value { adWords.update(a * 0.98, at: t) }
         }
-        if let db = s.audioLevelDB { sound.update(db: db, at: t) }
+        if let db = s.audioLevelDB {
+            sound.update(db: db, at: t)
+            if let e = muteDetector.update(db: db, at: t) { pendingMuteEvents.append(e) }
+        }
+        if s.muteIconVisible == true, userMutedSince == nil {
+            pendingMuteEvents.append(MuteEvent(time: t, change: .muted, source: "icon"))
+        }
+        if let f = s.fingerprint {
+            lastFingerprint = (t, f)
+            adPrintStreak = f.kind == .ad ? adPrintStreak + 1 : 0
+        } else if s.fingerprintChecked {
+            lastFingerprint = (t, nil)
+            adPrintStreak = 0
+        }
 
-        let badge = lastBadge.flatMap { t - $0.time <= config.badgeHoldSeconds ? $0.badge : nil }
-        let logoNow = logo.value
-        let barNow = scoreBar.value
-        let previewNow = preview.value ?? 0
-        let adTextNow = adText.value ?? 0
-        let sportsText = lastSportsTextAt.map { t - $0 < 6 } ?? false
-
-        // Countdown hold: the badge said how long the break lasts, so stay on "ad" until then.
-        let overlaysBack = logoEverSeen && (logoNow ?? 0) > config.overlaysBackAbove
-            && (!scoreBarEverSeen || (barNow ?? 0) > config.overlaysBackAbove)
-        var countdownHold = false
-        if let end = adEndsAt {
-            if t > end + config.countdownGraceSeconds || (badge == nil && overlaysBack) {
+        // Sam's presses: what the app thought at that moment decides what they teach.
+        for e in pendingMuteEvents {
+            muteEvent = e
+            var said: String?
+            switch e.change {
+            case .muted where userMutedSince == nil:
+                userMutedSince = e.time
+                let agreed = stablePhase == .ad || stablePhase == .preview
+                if !agreed { corrections += 1 }
+                retro = RetroLabel(from: e.time - config.retroSeconds, to: e.time,
+                                   label: FrameLabel(kind: .ad, firm: agreed, source: "you muted"))
+                said = agreed
+                    ? "You muted during the \(stablePhase == .ad ? "ad" : "promo"): agreed."
+                    : "You muted while I thought the show was on. Remembering this as an ad."
+            case .unmuted:
+                let wasWrong = stablePhase == .ad
+                if wasWrong { corrections += 1 }
+                userMutedSince = nil
+                lastUnmuteAt = e.time
                 adEndsAt = nil
-            } else {
-                countdownHold = badge == nil
+                showGoneSince = nil
+                said = wasWrong
+                    ? "You unmuted while I thought an ad was on. Ending the ad and remembering this as the show."
+                    : "You unmuted: the show is on."
+            default:
+                break
+            }
+            if let said {
+                feedback = said
+                events.append(StatusEvent(time: t, message: said))
             }
         }
-        let adEvidence = badge != nil || countdownHold
+        pendingMuteEvents.removeAll()
+        let recentUnmute = lastUnmuteAt.map { t - $0 < config.userUnmuteSeconds } ?? false
 
-        // 2. Content likelihood (log-odds sum).
+        func active(_ kind: MarkerKind, within hold: Double) -> Marker? {
+            lastMarker[kind].flatMap { t - $0.time <= hold ? $0.marker : nil }
+        }
+        let counter = active(.adCounter, within: config.markerHoldSeconds)
+        let skipAd = active(.skipAd, within: config.markerHoldSeconds)
+        let skipPreview = active(.skipPreview, within: config.previewMarkerHoldSeconds)
+        let continuePrompt = active(.continuePrompt, within: config.previewMarkerHoldSeconds)
+        let logoNow = logo.value
+        let barNow = scoreBar.value
+        let previewNow = previewWords.value ?? 0
+        let adWordsNow = adWords.value ?? 0
+        let sportsText = lastSportsTextAt.map { t - $0 < 6 } ?? false
+
+        // 2. Countdown hold, ended early only by the show's overlays being back for a few seconds.
+        let overlaysBackNow = logoEverSeen && (logoNow ?? 0) > config.overlaysBackAbove
+            && (!scoreBarEverSeen || (barNow ?? 0) > config.overlaysBackAbove)
+        if overlaysBackNow { overlaysBackSince = overlaysBackSince ?? t } else { overlaysBackSince = nil }
+        let overlaysBack = overlaysBackSince.map { t - $0 >= config.overlaysBackSeconds } ?? false
+        var countdownHold = false
+        if let end = adEndsAt {
+            if t > end + config.countdownGraceSeconds || (counter == nil && skipAd == nil && overlaysBack) {
+                adEndsAt = nil
+            } else {
+                countdownHold = counter == nil && skipAd == nil
+            }
+        }
+        // Live sports rule: the show's logo and score bar both gone.
+        let bothPresent = logoEverSeen && scoreBarEverSeen && (logoNow ?? 0) > config.presentAbove
+            && (barNow ?? 0) > config.presentAbove
+        if bothPresent { lastShowSeenAt = t }
+        let bothGone = logoEverSeen && scoreBarEverSeen
+            && (logoNow ?? 1) < config.showGoneBelow && (barNow ?? 1) < config.showGoneBelow
+            && (lastShowSeenAt.map { t - $0 < config.showSeenWithinSeconds } ?? false)
+        if bothGone, !recentUnmute { showGoneSince = showGoneSince ?? t } else { showGoneSince = nil }
+        let goneFor = showGoneSince.map { t - $0 } ?? 0
+        let showGone = goneFor >= config.showGoneSeconds && goneFor <= config.showGoneMaxSeconds
+
+        let fp = lastFingerprint.flatMap { t - $0.time <= 1.5 ? $0.match : nil }
+        let printAd = fp?.kind == .ad && fp?.firm == true && adPrintStreak >= config.fingerprintStreak && !recentUnmute
+
+        let adMarker = counter != nil || skipAd != nil || countdownHold
+        let previewMarker = !adMarker && (skipPreview != nil || continuePrompt != nil)
+
+        // 3. Content likelihood (log-odds sum).
         var z = config.prior
-        if adEvidence { z += config.badgeWeight }
+        if adMarker { z += config.adMarkerWeight }
+        if previewMarker { z += config.previewMarkerWeight }
+        if userMutedSince != nil { z += config.userMuteWeight }
+        if recentUnmute { z += config.userUnmuteWeight }
+        if let p = fp { z += p.kind == .ad ? config.fingerprintAdWeight : config.fingerprintContentWeight }
         if let l = logoNow, logoEverSeen { z += config.logoWeight * (l - 0.5) * 2 }
         if let b = barNow, scoreBarEverSeen { z += config.scoreBarWeight * (b - 0.5) * 2 }
-        if sportsText { z += 0.8 }
-        z += config.previewWeight * previewNow
-        z += config.adTextWeight * adTextNow
+        if sportsText { z += config.sportsTextWeight }
+        z += config.previewWordsWeight * previewNow
+        z += config.adWordsWeight * adWordsNow
         let likelihood = 1 / (1 + exp(-z))
 
-        // 3. Phase, with a short dwell so it doesn't flicker.
+        // 4. Phase. Markers act at once; inferred states wait.
         let raw: StatusSnapshot.Phase
-        if adEvidence { raw = .ad }
-        else if likelihood >= config.contentAbove { raw = .content }
-        else if previewNow >= 0.5 { raw = .preview }
-        else if likelihood <= config.adBelow { raw = .ad }
-        else { raw = .unsure }
-        updatePhase(raw, at: t, immediate: adEvidence)
+        let reason: String
+        if let m = counter ?? skipAd {
+            raw = .ad
+            reason = (m.kind == .skipAd ? "Skip Ad button " : "Ad counter ") + m.summary
+        } else if countdownHold, let end = adEndsAt {
+            raw = .ad
+            reason = "Ad counter countdown: about \(BreakTimer.mmss(max(0, end - t))) left"
+        } else if let m = skipPreview ?? continuePrompt {
+            raw = .preview
+            reason = (m.kind == .skipPreview ? "Skip button " : "Continue prompt ") + m.summary
+        } else if printAd, let p = fp {
+            raw = .ad
+            reason = String(format: "Matches an ad seen before (distance %.2f)", p.distance)
+        } else if showGone {
+            raw = .ad
+            reason = String(format: "Logo and score bar gone for %.0f s", goneFor)
+        } else if likelihood >= config.contentAbove {
+            raw = .content
+            if recentUnmute { reason = "You unmuted" }
+            else if fp?.kind == .content { reason = String(format: "Looks like the show (distance %.2f)", fp!.distance) }
+            else { reason = logoNow.map { String(format: "Logo %.0f%%", $0 * 100) } ?? "No ad markers" }
+        } else if previewNow >= 0.5 {
+            raw = .preview
+            reason = String(format: "Promo words (%.0f%%)", previewNow * 100)
+        } else if likelihood <= config.adBelow {
+            raw = .ad
+            if userMutedSince != nil { reason = "You muted the TV" }
+            else if fp?.kind == .ad { reason = String(format: "Looks like an ad seen before (distance %.2f)", fp!.distance) }
+            else { reason = "No marker; logo and score bar gone" }
+        } else {
+            raw = .unsure
+            reason = "Not enough evidence"
+        }
+        let markerDriven = adMarker || previewMarker || printAd || showGone
+        let dwell: Double
+        switch raw {
+        case _ where markerDriven: dwell = 0
+        case .ad: dwell = config.inferredAdDwellSeconds
+        case .preview: dwell = 2
+        case .content: dwell = 1.5
+        case .unsure: dwell = 3
+        }
+        updatePhase(raw, at: t, dwell: dwell)
 
-        // 4. Dots.
+        // 5. Dots.
         var dots: [Dot] = []
 
         let (soundState, soundConf, soundDetail) = sound.state(muteIconVisible: s.muteIconVisible)
         dots.append(Dot(kind: .sound, level: soundState == .on ? .on : soundState == .off ? .off : .unknown,
                         confidence: soundConf, value: sound.levelDB, detail: soundDetail))
 
-        let adDetail: String
-        if let badge {
-            adDetail = "Badge \"\(badge.text)\"" + (badge.remainingSeconds.map { ", \(BreakTimer.mmss(Double($0))) left" } ?? "")
-        } else if countdownHold, let end = adEndsAt {
-            adDetail = "Badge countdown: about \(BreakTimer.mmss(max(0, end - t))) left"
-        } else if stablePhase == .ad {
-            adDetail = "Logo and score bar gone"
-        } else {
-            adDetail = "No ad cues"
-        }
-        dots.append(Dot(kind: .ad,
-                        level: stablePhase == .ad ? .on : (raw == .ad || raw == .unsure) && likelihood < 0.5 ? .uncertain : .off,
-                        confidence: badge != nil ? 0.95 : countdownHold ? 0.85 : abs(likelihood - 0.5) * 2, value: nil, detail: adDetail))
+        let decisiveAd = adMarker || printAd || showGone
+        let adLevel: DotLevel = decisiveAd ? .on : stablePhase == .ad || (raw == .ad) ? .uncertain : .off
+        dots.append(Dot(kind: .ad, level: adLevel,
+                        confidence: decisiveAd ? 0.9 : abs(likelihood - 0.5) * 2, value: nil,
+                        detail: decisiveAd || raw == .ad ? reason : "No ad counter or Skip Ad button"))
 
-        let previewLevel: DotLevel = stablePhase == .preview ? .on : previewNow >= 0.25 ? .uncertain : .off
-        let previewDetail = previewNow > 0.05 ? String(format: "Promo words (%.0f%%)", previewNow * 100) : "No promo words"
-        dots.append(Dot(kind: .preview, level: previewLevel, confidence: previewNow, value: previewNow, detail: previewDetail))
+        let previewLevel: DotLevel = previewMarker ? .on : (stablePhase == .preview || previewNow >= 0.25) ? .uncertain : .off
+        let previewDetail: String
+        if previewMarker { previewDetail = reason }
+        else if previewNow > 0.05 { previewDetail = String(format: "Promo words (%.0f%%)", previewNow * 100) }
+        else { previewDetail = "No Skip or Continue button" }
+        dots.append(Dot(kind: .preview, level: previewLevel, confidence: previewMarker ? 0.9 : previewNow,
+                        value: previewNow, detail: previewDetail))
 
         let (breakP, breakReason) = breakTimer.likelihood(at: t)
-        let breakLevel: DotLevel = stablePhase == .ad ? .off : breakP >= 0.6 ? .on : breakP >= 0.3 ? .uncertain : .off
+        let inBreak = stablePhase == .ad
+        let breakLevel: DotLevel = inBreak ? .off : breakP >= 0.6 ? .on : breakP >= 0.3 ? .uncertain : .off
         dots.append(Dot(kind: .breakSoon, level: breakLevel, confidence: breakP, value: breakP,
-                        detail: stablePhase == .ad ? "In a break now" : breakReason))
+                        detail: inBreak ? "In a break now" : breakReason))
 
-        let sportsOn = (barNow.map { $0 > config.presentAbove } ?? false && scoreBarEverSeen) || sportsText
-        let sportsLevel: DotLevel = barNow == nil && !sportsText ? (scoreBarEverSeen ? .off : .unknown) : sportsOn ? .on : .off
+        let barPresent = (barNow.map { $0 > config.presentAbove } ?? false) && scoreBarEverSeen
+        let sportsLevel: DotLevel = barNow == nil && !sportsText ? (scoreBarEverSeen ? .off : .unknown)
+            : (barPresent || sportsText) ? .on : .off
         let sportsDetail = barNow.map { String(format: "Score bar %.0f%%", $0 * 100) + (sportsText ? ", clock read" : "") }
             ?? (sportsText ? "Game clock read" : "No score bar learned yet")
-        dots.append(Dot(kind: .sports, level: sportsLevel, confidence: barNow ?? (sportsText ? 0.7 : 0), value: barNow, detail: sportsDetail))
+        dots.append(Dot(kind: .sports, level: sportsLevel, confidence: barNow ?? (sportsText ? 0.7 : 0),
+                        value: barNow, detail: sportsDetail))
 
         let networkLevel: DotLevel = logoNow == nil ? .unknown : logoNow! > config.presentAbove ? .on : .off
         let networkDetail = logoNow.map { String(format: "Logo %.0f%%", $0 * 100) } ?? "No logo learned yet"
@@ -229,21 +407,45 @@ public final class StatusEngine {
 
         let contentLevel: DotLevel = likelihood >= config.contentAbove ? .on : likelihood <= config.adBelow ? .off : .uncertain
         dots.append(Dot(kind: .content, level: contentLevel, confidence: abs(likelihood - 0.5) * 2, value: likelihood,
-                        detail: String(format: "%.0f%% likely content", likelihood * 100)))
+                        detail: String(format: "%.0f%% likely content. ", likelihood * 100) + reason))
 
-        return StatusSnapshot(time: t, dots: dots, contentLikelihood: likelihood, phase: stablePhase,
-                              adBadgeText: badge?.text,
-                              adSecondsRemaining: badge?.remainingSeconds
-                                ?? (countdownHold ? adEndsAt.map { Int(max(0, $0 - t).rounded()) } : nil))
+        // What to save this frame as. Never decided by the fingerprint library, so it can't teach itself.
+        var label: FrameLabel?
+        if adMarker {
+            label = FrameLabel(kind: .ad, firm: true, source: "ad counter")
+        } else if showGone {
+            label = FrameLabel(kind: .ad, firm: true, source: "logo and score bar gone")
+        } else if userMutedSince != nil, !previewMarker {
+            // Muted with the show's logo and score bar still up: maybe a phone call, so nothing is learned (not even
+            // "show", in case the overlays are misread during an ad). Firm only when the overlays agree the show is gone.
+            if !bothPresent {
+                label = FrameLabel(kind: .ad, firm: (logoNow ?? 1) < config.presentAbove, source: "you muted")
+            }
+        } else if recentUnmute, !previewMarker {
+            label = FrameLabel(kind: .content, firm: bothPresent || (!scoreBarEverSeen && (logoNow ?? 0) > config.overlaysBackAbove),
+                               source: "you unmuted")
+        } else if !previewMarker, (logoNow ?? 0) > config.overlaysBackAbove,
+                  !scoreBarEverSeen || (barNow ?? 0) > config.overlaysBackAbove, previewNow < 0.25 {
+            label = FrameLabel(kind: .content, firm: true, source: "show overlays")
+        }
+
+        let active = [counter, skipAd, skipPreview, continuePrompt].compactMap { $0 }
+        let shownCounter = counter
+        return StatusSnapshot(
+            time: t, dots: dots, contentLikelihood: likelihood, phase: stablePhase,
+            adBadgeText: shownCounter?.text,
+            adSecondsRemaining: shownCounter?.remainingSeconds
+                ?? (countdownHold ? adEndsAt.map { Int(max(0, $0 - t).rounded()) } : nil),
+            activeMarkers: active, reason: reason, muteEvent: muteEvent, frameLabel: label, retroLabel: retro,
+            feedback: feedback, userMuted: userMutedSince != nil, corrections: corrections)
     }
 
-    private func updatePhase(_ raw: StatusSnapshot.Phase, at t: Double, immediate: Bool) {
+    private func updatePhase(_ raw: StatusSnapshot.Phase, at t: Double, dwell: Double) {
         if raw == stablePhase {
             phaseCandidate = nil
             return
         }
         if phaseCandidate?.phase != raw { phaseCandidate = (raw, t) }
-        let dwell = immediate ? 0 : (raw == .unsure ? 3.0 : 1.5)
         guard let c = phaseCandidate, t - c.since >= dwell else { return }
         let old = stablePhase
         stablePhase = raw

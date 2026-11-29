@@ -139,6 +139,7 @@ struct DebugPanel: View {
                 Text(String(format: "Logo %@ · Score bar %@ · Audio %@ · %.0f ms%@",
                             fmt(d.logo), fmt(d.scoreBar), d.audioDB.map { String(format: "%.0f dB", $0) } ?? "–",
                             d.milliseconds, d.screenFound ? "" : " · TV not found, using whole frame"))
+                Text("Learned \(d.learnedAds) ad frames, \(d.learnedShow) show frames · \(d.corrections) corrections from your mute presses")
             }
             if !controller.lastText.isEmpty {
                 Text("Text: " + controller.lastText.prefix(12).joined(separator: " | "))

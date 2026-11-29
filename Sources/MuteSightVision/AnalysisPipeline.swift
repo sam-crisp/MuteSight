@@ -43,8 +43,19 @@ enum GrayRenderer {
 /// Runs every detector on each frame and feeds the status engine.
 public final class AnalysisPipeline {
     public struct Options: Sendable {
-        /// Run OCR at most this often (seconds). OCR is the slowest step.
-        public var ocrInterval = 1.0
+        /// Run full-screen OCR at most this often (seconds). It only feeds backup cues (promo words, game clock);
+        /// the corner marker scan runs every frame.
+        public var ocrInterval = 2.0
+        /// Read the corners for ad counters and Skip / Continue buttons.
+        public var scanMarkers = true
+        /// Fingerprint the screen this often (seconds), to match and grow the library.
+        public var fingerprintInterval = 0.5
+        public var useFingerprints = true
+        /// Save at most one fingerprint of each kind this often (seconds).
+        public var saveAdEvery = 1.0
+        public var saveContentEvery = 5.0
+        /// Skip ad fingerprints for this long after an ad label starts.
+        public var adOnsetSkipSeconds = 2.0
         /// Size of the straightened screen used for OCR and the preview.
         public var screenSize = CGSize(width: 1920, height: 1080)
         /// Size of the grayscale image used by the logo and score bar detectors.
@@ -60,6 +71,11 @@ public final class AnalysisPipeline {
         public var screenFound: Bool
         public var logo: OverlayDetector.Result
         public var scoreBar: OverlayDetector.Result
+        /// Corners the marker scanner read this frame.
+        public var scannedZones: [ScreenZone]
+        /// Nearest saved ad and show distances, when fingerprinted this frame (for tuning).
+        public var nearestAd: Double?
+        public var nearestContent: Double?
         public var processingSeconds: Double
     }
 
@@ -69,14 +85,25 @@ public final class AnalysisPipeline {
     public let logos = OverlayDetector(regions: OverlayDetector.Region.logoCorners)
     public let scoreBars = OverlayDetector(regions: OverlayDetector.Region.scoreBars)
     public let textReader = TextReader()
+    public let markerScanner: MarkerScanner
+    public let library: FingerprintLibrary
+    private var recentPrints: [(time: Double, print: VNFeaturePrintObservation, overlaysUp: Bool)] = []
+    /// When the current run of ad labels began; the first moments of a break are not saved (the cut may not have
+    /// happened yet on screen when the counter is first read).
+    private var adLabelSince: Double?
+    private var lastPrintAt = -Double.infinity
+    private var lastSaved: [FrameLabel.Kind: Double] = [:]
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var lastOCR = -Double.infinity
     private var lastPhase: StatusSnapshot.Phase = .unsure
 
-    public init(options: Options = Options(), engine: StatusEngine = StatusEngine(), locator: ScreenLocator = ScreenLocator()) {
+    public init(options: Options = Options(), engine: StatusEngine = StatusEngine(), locator: ScreenLocator = ScreenLocator(),
+                library: FingerprintLibrary = FingerprintLibrary()) {
+        self.library = library
         self.options = options
         self.engine = engine
         self.locator = locator
+        self.markerScanner = MarkerScanner()
     }
 
     public func process(_ frame: AnalysisFrame) -> Output {
@@ -88,6 +115,16 @@ public final class AnalysisPipeline {
         var logo = OverlayDetector.Result(scores: [:], maskFractions: [:])
         var bar = OverlayDetector.Result(scores: [:], maskFractions: [:])
         var text: [TextItem]?
+        var markerText: [TextItem]?
+        var zones: [ScreenZone] = []
+        if options.scanMarkers {
+            // Straighten again at the scanner's larger size, straight from the camera frame, so corner text keeps
+            // all the detail the camera captured. Core Image only renders the corners that are cut out.
+            let zoomed = locator.rectify(frame.image, quad: quad, size: markerScanner.renderSize)
+            let scan = markerScanner.scan(zoomed, at: frame.time)
+            markerText = scan.items
+            zones = scan.zones
+        }
         if let cgScreen {
             let gray = GrayRenderer.render(cgScreen, width: options.overlaySize.width, height: options.overlaySize.height)
             // Don't learn overlays during an ad: the streaming "Ad" badge would be learned as a logo.
@@ -100,11 +137,52 @@ public final class AnalysisPipeline {
             }
         }
 
-        let signals = FrameSignals(time: frame.time, text: text, logoScore: logo.best,
-                                   scoreBarScore: bar.best, audioLevelDB: frame.audioLevelDB)
+        var print: VNFeaturePrintObservation?
+        var match: FingerprintMatch?
+        var nearestAd: Double?, nearestContent: Double?
+        if options.useFingerprints, let cgScreen, frame.time - lastPrintAt >= options.fingerprintInterval {
+            lastPrintAt = frame.time
+            print = FingerprintLibrary.featurePrint(of: cgScreen)
+            if let print {
+                let n = library.nearest(print, at: frame.time)
+                nearestAd = n.ad?.0
+                nearestContent = n.content?.0
+                match = library.match(print, at: frame.time)
+                let overlaysUp = (logo.best ?? 0) > 0.5 && (bar.best ?? (logo.best ?? 0)) > 0.5
+                recentPrints.append((frame.time, print, overlaysUp))
+                recentPrints.removeAll { $0.time < frame.time - 20 }
+            }
+        }
+
+        let signals = FrameSignals(time: frame.time, text: text, markerText: markerText, logoScore: logo.best,
+                                   scoreBarScore: bar.best, audioLevelDB: frame.audioLevelDB,
+                                   fingerprint: match, fingerprintChecked: print != nil)
         let snapshot = engine.ingest(signals)
+        learn(from: snapshot, print: print, at: frame.time)
         lastPhase = snapshot.phase
         return Output(snapshot: snapshot, signals: signals, screen: cgScreen, screenFound: quad != nil,
-                      logo: logo, scoreBar: bar, processingSeconds: Date().timeIntervalSince(started))
+                      logo: logo, scoreBar: bar, scannedZones: zones, nearestAd: nearestAd, nearestContent: nearestContent,
+                      processingSeconds: Date().timeIntervalSince(started))
+    }
+
+    /// Grows the fingerprint library from the engine's labels (ad counter, overlays gone, Sam's presses).
+    private func learn(from snapshot: StatusSnapshot, print: VNFeaturePrintObservation?, at t: Double) {
+        guard options.useFingerprints else { return }
+        if let retro = snapshot.retroLabel {
+            // Frames where the show's overlays were plainly up are not taught as ads.
+            for p in recentPrints where p.time >= retro.from && p.time <= retro.to && !(retro.label.kind == .ad && p.overlaysUp) {
+                library.add(p.print, label: retro.label, at: p.time)
+            }
+        }
+        if snapshot.frameLabel?.kind == .ad { adLabelSince = adLabelSince ?? t } else { adLabelSince = nil }
+        guard let print, let label = snapshot.frameLabel else { return }
+        if label.kind == .ad {
+            if t - (adLabelSince ?? t) < options.adOnsetSkipSeconds { return }
+            if recentPrints.last?.time == t, recentPrints.last?.overlaysUp == true { return }
+        }
+        let every = label.kind == .ad ? options.saveAdEvery : options.saveContentEvery
+        guard t - (lastSaved[label.kind] ?? -Double.infinity) >= every else { return }
+        lastSaved[label.kind] = t
+        library.add(print, label: label, at: t)
     }
 }

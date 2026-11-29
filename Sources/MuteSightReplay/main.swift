@@ -16,7 +16,10 @@ import UniformTypeIdentifiers
 //   --crop x,y,w,h      manual TV crop, normalized, top-left origin (skips automatic screen detection)
 //   --start S           seconds into the clip to start
 //   --snapshots DIR     save the straightened screen once per 5 s, to check the crop
-//   --verbose           print OCR text when it is read
+//   --library DIR       load the fingerprint library from DIR first and save it back at the end
+//   --no-markers        ignore ad counters and Skip / Continue buttons (to test the other signals)
+//   --presses LIST      pretend Sam pressed mute / unmute, e.g. "80:mute,104:unmute"
+//   --verbose           print OCR text when it is read (full screen and corner scans)
 
 struct Segment: Decodable {
     var start: Double
@@ -69,7 +72,25 @@ if let crop = option("--crop") {
     locator.manualQuad = ScreenQuad(topLeftOriginRect: CGRect(x: v[0], y: v[1], width: v[2], height: v[3]))
 }
 
-let pipeline = AnalysisPipeline(locator: locator)
+var engineConfig = StatusEngine.Config()
+var pipelineOptions = AnalysisPipeline.Options()
+if args.contains("--no-markers") {
+    engineConfig.useMarkers = false
+    pipelineOptions.scanMarkers = false
+}
+let library = FingerprintLibrary()
+let libraryDir = option("--library").map { URL(fileURLWithPath: $0) }
+if let libraryDir {
+    do { try library.load(from: libraryDir) } catch { fail("Could not load library: \(error)") }
+    print("Fingerprint library: \(library.adCount) ads, \(library.contentCount) show frames loaded")
+}
+var presses: [MuteEvent] = (option("--presses") ?? "").split(separator: ",").compactMap { part in
+    let bits = part.split(separator: ":")
+    guard bits.count == 2, let t = Double(bits[0]) else { return nil }
+    return MuteEvent(time: t, change: bits[1].hasPrefix("un") ? .unmuted : .muted, source: "replay")
+}
+let pipeline = AnalysisPipeline(options: pipelineOptions, engine: StatusEngine(config: engineConfig), locator: locator,
+                                library: library)
 let source = VideoFileSource(url: URL(fileURLWithPath: path), fps: fps, realtime: false,
                              startAt: option("--start").flatMap(Double.init) ?? 0)
 
@@ -89,7 +110,7 @@ func savePNG(_ image: CGImage, to path: String) {
     CGImageDestinationFinalize(dest)
 }
 
-print("time   phase    content  snd ad  prv brk spt net  logo  bar   audio  badge")
+print("time   phase    content  snd ad  prv brk spt net  logo  bar   audio  why")
 var lastPrintedSecond = -1
 var scored = 0
 var agreed = 0
@@ -98,16 +119,33 @@ var processing: [Double] = []
 var soundScored = 0
 var soundAgreed = 0
 var lastSnapshotAt = -Double.infinity
+var nearestAdBy: [String: [Double]] = [:]
+var nearestContentBy: [String: [Double]] = [:]
+var markerSeconds: [MarkerKind: Set<Int>] = [:]
 
 let done = DispatchSemaphore(value: 0)
 Task.detached {
     for await frame in source.frames() {
+        while let p = presses.first, p.time <= frame.time {
+            pipeline.engine.noteMuteChange(p)
+            presses.removeFirst()
+        }
         let out = pipeline.process(frame)
         processing.append(out.processingSeconds)
         let s = out.snapshot
+        if let f = s.feedback { print(String(format: "  [%.1fs] ", s.time) + f) }
+        if let truth = labels?.segments.first(where: { s.time >= $0.start && s.time < $0.end }) {
+            if let d = out.nearestAd { nearestAdBy[truth.label, default: []].append(d) }
+            if let d = out.nearestContent { nearestContentBy[truth.label, default: []].append(d) }
+        }
+        for m in s.activeMarkers { markerSeconds[m.kind, default: []].insert(Int(s.time)) }
 
         if verbose, let text = out.signals.text, !text.isEmpty {
             print(String(format: "  [%.1fs] OCR: ", s.time) + text.map(\.text).joined(separator: " | "))
+        }
+        if verbose, let text = out.signals.markerText, !text.isEmpty {
+            let zones = out.scannedZones.map(\.rawValue).joined(separator: ",")
+            print(String(format: "  [%.1fs] corners (%@): ", s.time, zones as NSString) + text.map(\.text).joined(separator: " | "))
         }
         if let snapshotDir, let screen = out.screen, s.time - lastSnapshotAt >= 5 {
             lastSnapshotAt = s.time
@@ -122,9 +160,8 @@ Task.detached {
         let logo = out.signals.logoScore.map { String(format: "%.2f", $0) } ?? "  - "
         let bar = out.signals.scoreBarScore.map { String(format: "%.2f", $0) } ?? "  - "
         let audio = out.signals.audioLevelDB.map { String(format: "%4.0f", $0) } ?? "   -"
-        let badge = s.adBadgeText.map { "\"\($0)\"" } ?? ""
         print(String(format: "%5.1f  %-8@ %5.0f%%   ", s.time, s.phase.rawValue as NSString, s.contentLikelihood * 100)
-              + dots + "  \(logo)  \(bar)  \(audio)  \(badge)" + (out.screenFound ? "" : "  (no TV found)"))
+              + dots + "  \(logo)  \(bar)  \(audio)  \(s.reason)" + (out.screenFound ? "" : "  (no TV found)"))
 
         if let labels, let truth = labels.segments.first(where: { s.time >= $0.start && s.time < $0.end }) {
             let tol = labels.tolerance ?? 2
@@ -154,6 +191,25 @@ done.wait()
 
 print("\nPhase changes:")
 for e in pipeline.engine.events { print(String(format: "  %6.1fs  %@", e.time, e.message as NSString)) }
+
+print("\nMarkers seen (seconds of the clip):")
+if markerSeconds.isEmpty { print("  none") }
+for kind in MarkerKind.allCases {
+    guard let secs = markerSeconds[kind]?.sorted(), let first = secs.first, let last = secs.last else { continue }
+    print("  \(kind.rawValue): \(secs.count) s, from \(first)s to \(last)s")
+}
+
+func median(_ v: [Double]) -> String {
+    guard !v.isEmpty else { return "-" }
+    return String(format: "%.2f", v.sorted()[v.count / 2])
+}
+print("\nFingerprints: library now \(library.adCount) ads, \(library.contentCount) show frames; \(pipeline.engine.events.count) events")
+for label in ["content", "ad", "preview"] where nearestAdBy[label] != nil || nearestContentBy[label] != nil {
+    print("  during \(label): median distance to nearest saved ad \(median(nearestAdBy[label] ?? [])), to nearest show frame \(median(nearestContentBy[label] ?? []))")
+}
+if let libraryDir {
+    do { try library.save(to: libraryDir) } catch { print("Could not save library: \(error)") }
+}
 
 let sorted = processing.sorted()
 if !sorted.isEmpty {
