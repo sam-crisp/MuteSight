@@ -291,6 +291,9 @@ public final class MacCameraSource: NSObject, FrameSource, AVCaptureVideoDataOut
     public var fps: Double
     public private(set) var cameraName = ""
     public private(set) var microphoneName = ""
+    /// Video frames the camera has delivered (for the UI: shows whether the camera is really running).
+    public var framesReceived: Int { lock.withLock { received } }
+    private var received = 0
 
     private let videoQueue = DispatchQueue(label: "mutesight.mac.camera")
     private let audioQueue = DispatchQueue(label: "mutesight.mac.mic")
@@ -321,7 +324,6 @@ public final class MacCameraSource: NSObject, FrameSource, AVCaptureVideoDataOut
     public func configure(camera preferred: AVCaptureDevice? = nil) throws {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
-        session.sessionPreset = session.canSetSessionPreset(.hd4K3840x2160) ? .hd4K3840x2160 : .high
 
         guard let camera = preferred ?? Self.availableCameras().first else {
             throw NSError(domain: "MuteSight", code: 1, userInfo: [NSLocalizedDescriptionKey:
@@ -329,16 +331,24 @@ public final class MacCameraSource: NSObject, FrameSource, AVCaptureVideoDataOut
         }
         cameraName = camera.localizedName
         let input = try AVCaptureDeviceInput(device: camera)
-        if session.canAddInput(input) { session.addInput(input) }
-        if !session.canSetSessionPreset(.hd4K3840x2160), session.canSetSessionPreset(.hd1920x1080) {
-            session.sessionPreset = .hd1920x1080
+        guard session.canAddInput(input) else {
+            throw NSError(domain: "MuteSight", code: 2, userInfo: [NSLocalizedDescriptionKey: "Can't use the camera \(camera.localizedName)"])
+        }
+        session.addInput(input)
+        // Choose the preset after the camera is attached: the best one this camera supports.
+        for preset in [AVCaptureSession.Preset.hd4K3840x2160, .hd1920x1080, .high] where session.canSetSessionPreset(preset) {
+            session.sessionPreset = preset
+            break
         }
 
         let video = AVCaptureVideoDataOutput()
         video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         video.alwaysDiscardsLateVideoFrames = true
         video.setSampleBufferDelegate(self, queue: videoQueue)
-        if session.canAddOutput(video) { session.addOutput(video) }
+        guard session.canAddOutput(video) else {
+            throw NSError(domain: "MuteSight", code: 3, userInfo: [NSLocalizedDescriptionKey: "Can't read video from \(camera.localizedName)"])
+        }
+        session.addOutput(video)
 
         let mics = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone], mediaType: .audio, position: .unspecified).devices
         let mic = mics.first { $0.localizedName.localizedCaseInsensitiveContains("iphone") }
@@ -382,6 +392,7 @@ public final class MacCameraSource: NSObject, FrameSource, AVCaptureVideoDataOut
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let (cont, time, db): (AsyncStream<AnalysisFrame>.Continuation?, Double, Double?) = lock.withLock {
+            received += 1
             if startTime == nil { startTime = pts }
             let t = pts - (startTime ?? pts)
             guard t - lastYield >= 1 / fps else { return (nil, t, nil) }

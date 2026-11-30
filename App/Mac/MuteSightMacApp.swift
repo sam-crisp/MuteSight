@@ -59,6 +59,10 @@ final class MacController: ObservableObject {
     @Published var useJudge = true
     @Published var selectedCameraID: String?
     @Published var cameraAccess = ""
+    /// What the camera is doing, in words ("Camera on, no TV in view yet", …).
+    @Published var cameraStatus = ""
+    private var cameraSource: MacCameraSource?
+    private var watchdog: Task<Void, Never>?
     let log = Logger(subsystem: "com.mutesight.mac", category: "camera")
 
     let judge = QwenJudge()
@@ -138,7 +142,24 @@ final class MacController: ObservableObject {
         }
         log.info("Watching with \(camera.cameraName, privacy: .public), mic \(camera.microphoneName, privacy: .public)")
         let mic = camera.microphoneName.isEmpty ? "" : " · mic: \(camera.microphoneName)"
+        cameraSource = camera
         run(source: camera, name: camera.cameraName + mic)
+        cameraStatus = "Starting \(camera.cameraName)…"
+        watchdog = Task { [weak self] in
+            // Report whether frames really arrive, so a silent camera can't look like "looking for the TV".
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, let cam = self.cameraSource, self.running else { return }
+                let n = cam.framesReceived
+                if n == 0 {
+                    self.cameraStatus = "No video from \(cam.cameraName) yet. If this lasts, pick another camera or reconnect it."
+                } else if self.screenStatus == .searching || self.screenStatus == nil {
+                    self.cameraStatus = "Camera is on (\(n) frames), but no TV in view: point the camera at the TV."
+                } else {
+                    self.cameraStatus = "Camera is on (\(n) frames)."
+                }
+            }
+        }
     }
 
     func startVideo(url: URL) {
@@ -150,6 +171,10 @@ final class MacController: ObservableObject {
     }
 
     func stop() {
+        watchdog?.cancel()
+        watchdog = nil
+        cameraSource = nil
+        cameraStatus = ""
         task?.cancel()
         source?.stop()
         task = nil
@@ -274,6 +299,9 @@ struct MacContentView: View {
             Text(controller.running ? "Watching: \(controller.sourceName)" : "Not watching. The iPhone on a stand shows up as a Continuity Camera.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+            if !controller.cameraStatus.isEmpty {
+                Text(controller.cameraStatus).font(.callout.weight(.semibold)).foregroundStyle(.yellow)
+            }
             Text(controller.cameraAccess).font(.footnote).foregroundStyle(.secondary)
             if let error = controller.errorMessage {
                 Text(error).font(.footnote).foregroundStyle(.red)
@@ -346,7 +374,7 @@ struct MacScreenPreview: View {
             } else {
                 VStack(spacing: 6) {
                     Image(systemName: "tv").font(.largeTitle)
-                    Text(running ? "Looking for the TV…" : "Watch the TV through your iPhone, or play a recording")
+                    Text(running ? "Waiting for the first camera picture…" : "Watch the TV through your iPhone, or play a recording")
                         .font(.footnote)
                 }
                 .foregroundStyle(.secondary)
