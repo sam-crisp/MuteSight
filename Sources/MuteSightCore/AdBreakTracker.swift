@@ -1,6 +1,13 @@
 import Foundation
 
-/// Decides "program" vs "ad break" from the vision-language model's verdicts alone.
+/// Decides "program" vs "ad break" from the vision-language model's verdicts, plus the streaming service's ad
+/// counter when one is read.
+///
+/// Two modes, from the program card:
+/// - LIVE (sports, news, a channel): the model decides, as below; a visible ad counter starts a break at once.
+/// - ON-DEMAND (streaming episodes, movies): the ad counter decides. A read counter starts a break at once and holds
+///   it through its countdown; the break ends when the counter is gone and its countdown has run out. The model alone
+///   can't start a break here (it can only say "maybe ad"), which keeps parody sketches from being called ads.
 ///
 /// Each verdict adds signed evidence (ad / promo positive, program negative, weighted by confidence, plus small
 /// bonuses for what the model saw: an advertiser's logo or fine print point to an ad, the program's scorebug or
@@ -41,6 +48,14 @@ public struct AdBreakTracker: Sendable {
         public var minBreak = 30.0
         public var typicalBreak = 180.0
         public var longBreak = 240.0
+        /// Live programs other than sports (news, a channel): a stricter warm-up, unless a counter was seen.
+        public var nonSportsEnterVerdicts = 3
+        public var nonSportsEnterWindow = 10.0
+        /// A studio audience (laughter, applause) on a comedy program counts toward "program".
+        public var audienceBonus = 0.3
+        /// A read ad counter counts for this long; a countdown holds the break until it ends plus `counterGrace`.
+        public var counterHold = 4.0
+        public var counterGrace = 2.0
         public init() {}
     }
 
@@ -54,6 +69,9 @@ public struct AdBreakTracker: Sendable {
         public var reason: String
         /// Positive means "ad", negative "program".
         public var evidence: Double
+        public var mode: ProgramCard.Mode = .live
+        /// The ad counter last read, while it counts ("Ad 1 of 3 · 0:45").
+        public var counterText: String?
     }
 
     public var config: Config
@@ -61,6 +79,15 @@ public struct AdBreakTracker: Sendable {
     public private(set) var evidence = 0.0
     /// What's being watched, e.g. "college football, Clemson vs South Carolina, ESPN2" (set by the caller).
     public var programIdentity: String?
+    /// The program card, when known: decides live vs on-demand and how strict the warm-up is.
+    public var card: ProgramCard? {
+        didSet { if let t = card?.title { programIdentity = t } }
+    }
+    public var mode: ProgramCard.Mode { card?.mode ?? .live }
+    /// The latest ad counter read ("Ad 1 of 3 · 0:45"), while it counts.
+    public private(set) var counterText: String?
+    private var counterSeenAt: Double?
+    private var counterEndsAt: Double?
     /// Learned typical break length per program identity (median of completed breaks).
     public private(set) var breakLengths: [String: [Double]] = [:]
 
@@ -83,8 +110,54 @@ public struct AdBreakTracker: Sendable {
     }
 
     /// Adds one verdict. `matchesProgram` is true when the model's program hint matches the program identity.
+    /// The streaming service's ad counter was read on screen (e.g. "Ad 2:30"): an ad is playing.
     @discardableResult
-    public mutating func add(_ v: JudgeVerdict, matchesProgram: Bool = false) -> Output {
+    public mutating func addCounter(_ text: String, remainingSeconds: Int?, at time: Double) -> Output {
+        decay(to: time)
+        counterSeenAt = time
+        counterText = text
+        if let r = remainingSeconds { counterEndsAt = time + Double(r) }
+        evidence = config.evidenceLimit
+        if phase != .adBreak {
+            phase = .adBreak
+            breakStart = time
+            programRun = 0
+            programRunMatched = 0
+        }
+        let left = counterEndsAt.map { String(format: ", %.0f s left", max(0, $0 - time)) } ?? ""
+        lastReason = "Ad counter \"\(text)\"" + left
+        return output(at: time)
+    }
+
+    /// A counter-started break in on-demand mode ends once the counter is gone and its countdown has run out.
+    private mutating func expireCounter(at time: Double) {
+        let seen = counterSeenAt.map { time - $0 <= config.counterHold } ?? false
+        let counting = counterEndsAt.map { time <= $0 + config.counterGrace } ?? false
+        if !seen { counterText = nil }
+        guard phase == .adBreak, mode == .onDemand, !seen, !counting, counterSeenAt != nil else { return }
+        let elapsed = time - (breakStart ?? time)
+        endBreak(at: time, reason: String(format: "Program back after %.0f s: the ad counter is gone", elapsed))
+        counterSeenAt = nil
+        counterEndsAt = nil
+    }
+
+    private mutating func endBreak(at time: Double, reason: String) {
+        phase = .program
+        if let start = breakStart {
+            breakLengths[programIdentity ?? "unknown", default: []].append(time - start)
+        }
+        breakStart = nil
+        lastBreakEnd = time
+        recentAd.removeAll()
+        evidence = min(evidence, 0)
+        lastReason = reason
+    }
+
+    /// Adds one verdict. `matchesProgram`: the model's hint matches the program identity. `audience`: laughter or
+    /// applause was heard.
+    @discardableResult
+    public mutating func add(_ v: JudgeVerdict, matchesProgram: Bool = false, audience: Bool = false) -> Output {
+        expireCounter(at: v.time)
         decay(to: v.time)
         let c = v.confidence
         var delta: Double
@@ -97,6 +170,7 @@ public struct AdBreakTracker: Sendable {
         if v.cues.smallPrint == true { delta += config.smallPrintBonus }
         if v.cues.scorebug == true { delta -= config.scorebugBonus }
         if v.cues.networkBug == true, matchesProgram { delta -= config.networkBugBonus }
+        if audience, card?.kind.hasParodyAds == true { delta -= config.audienceBonus }
         evidence = max(-config.evidenceLimit, min(config.evidenceLimit, evidence + delta))
 
         let adLike = v.label != .program && c >= config.confidentAbove
@@ -108,14 +182,21 @@ public struct AdBreakTracker: Sendable {
             programRun += 1
             if v.cues.scorebug == true || matchesProgram { programRunMatched += 1 }
         }
-        recentAd.removeAll { v.time - $0 > config.enterWindow }
+        let liveNonSports = mode == .live && card != nil && card?.kind != .liveSports
+        let window = liveNonSports ? config.nonSportsEnterWindow : config.enterWindow
+        recentAd.removeAll { v.time - $0 > window }
 
         let clue = v.clues.isEmpty ? v.label.rawValue : v.clues
         switch phase {
         case .unsure, .program:
             let recentlyEnded = lastBreakEnd.map { v.time - $0 < config.reentrySeconds } ?? false
-            let needed = recentlyEnded ? config.reentryVerdicts : config.enterVerdicts
-            if evidence > config.enterEvidence && recentAd.count >= needed {
+            var needed = recentlyEnded ? config.reentryVerdicts : config.enterVerdicts
+            if liveNonSports { needed = max(needed, config.nonSportsEnterVerdicts) }
+            if mode == .onDemand {
+                // Only the ad counter starts a break here.
+                if phase == .unsure && programRun >= 2 { phase = .program }
+                lastReason = adLike ? "Program (maybe ad, but no ad counter: \(clue))" : "Program: \(clue)"
+            } else if evidence > config.enterEvidence && recentAd.count >= needed {
                 phase = .adBreak
                 breakStart = v.time
                 programRun = 0
@@ -135,16 +216,14 @@ public struct AdBreakTracker: Sendable {
                 ? config.exitVerdictsWhenMatched : config.exitVerdicts
             if elapsed < config.minBreak { needed += 1 }
             if elapsed > typicalBreak { needed = max(1, needed - 1) }
-            if programRun >= needed && evidence < 0 {
-                phase = .program
-                if let start = breakStart {
-                    let key = programIdentity ?? "unknown"
-                    breakLengths[key, default: []].append(v.time - start)
-                }
-                breakStart = nil
-                lastBreakEnd = v.time
-                recentAd.removeAll()
-                lastReason = String(format: "Program back after %.0f s: %@", elapsed, clue)
+            let counterHolding = counterSeenAt.map { v.time - $0 <= config.counterHold } ?? false
+                || counterEndsAt.map { v.time <= $0 + config.counterGrace } ?? false
+            if counterHolding {
+                lastReason = counterText.map { "Ad counter \"\($0)\"" } ?? lastReason
+            } else if mode == .onDemand && counterSeenAt != nil {
+                lastReason = String(format: "Ad break, %.0f s: waiting for the ad counter to finish", elapsed)
+            } else if programRun >= needed && evidence < 0 {
+                endBreak(at: v.time, reason: String(format: "Program back after %.0f s: %@", elapsed, clue))
             } else {
                 let long = elapsed > config.longBreak ? " (long break?)" : ""
                 lastReason = String(format: "Ad break, %.0f s%@: %@", elapsed, long, clue)
@@ -157,6 +236,7 @@ public struct AdBreakTracker: Sendable {
     /// The current state at `time` (evidence fades between verdicts).
     public mutating func output(at time: Double) -> Output {
         decay(to: time)
+        expireCounter(at: time)
         let conf: Double
         switch phase {
         case .adBreak: conf = min(1, max(0.5, 0.5 + evidence / 4))
@@ -164,7 +244,7 @@ public struct AdBreakTracker: Sendable {
         case .unsure: conf = 0.3
         }
         return Output(phase: phase, confidence: conf, breakElapsed: breakStart.map { time - $0 },
-                      reason: lastReason, evidence: evidence)
+                      reason: lastReason, evidence: evidence, mode: mode, counterText: counterText)
     }
 
     private mutating func decay(to time: Double) {

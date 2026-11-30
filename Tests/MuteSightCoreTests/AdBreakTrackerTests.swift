@@ -124,3 +124,74 @@ final class AdBreakTrackerTests: XCTestCase {
         XCTAssertEqual(p?.cues.scorebug, true)
     }
 }
+
+final class ProgramCardTests: XCTestCase {
+    func v(_ label: JudgeVerdict.Label, _ t: Double, conf: Double = 0.8) -> JudgeVerdict {
+        JudgeVerdict(label: label, confidence: conf, clues: label.rawValue, time: t)
+    }
+
+    func testParsesAndVotes() {
+        let a = ProgramCard.parseIdentify("Title: Saturday Night Live\nKind: sketch comedy\nService: Peacock\nLive: no, on-demand\nLook: studio stage, live audience")
+        XCTAssertEqual(a?.title, "Saturday Night Live")
+        XCTAssertEqual(a?.kind, .sketchComedy)
+        XCTAssertEqual(a?.service, "Peacock")
+        XCTAssertEqual(a?.modelSaysLive, false)
+        XCTAssertEqual(a?.mode, .onDemand)
+        XCTAssertNil(ProgramCard.parseIdentify("Title: unknown\nKind: other"))
+        let b = ProgramCard.parseIdentify("**Title:** College football: South Carolina vs Clemson\nKind: live sports\nService: ESPN2\nLive: yes\nLook: scorebug at the bottom")
+        XCTAssertEqual(b?.kind, .liveSports)
+        XCTAssertEqual(b?.mode, .live)
+        let c = ProgramCard(title: "saturday night live", kind: .sketchComedy)
+        XCTAssertEqual(ProgramCard.vote([a!, b!, c])?.title, "Saturday Night Live")
+    }
+
+    func testPromptContextByKind() {
+        var snl = ProgramCard(title: "SNL", kind: .sketchComedy, service: "Peacock")
+        let p = snl.promptContext(audio: ["laughter", "applause"])
+        XCTAssertTrue(p.contains("parody commercials"))
+        XCTAssertTrue(p.contains("ad counter or 'Ad' label"))
+        XCTAssertTrue(p.contains("Audio: laughter, applause."))
+        snl.modeOverride = .live
+        XCTAssertEqual(snl.mode, .live)
+        let game = ProgramCard(title: "Clemson vs South Carolina", kind: .liveSports, service: "ESPN2")
+        XCTAssertTrue(game.promptContext().contains("lean AD"))
+        XCTAssertFalse(game.promptContext().contains("parody"))
+    }
+
+    func testOnDemandOnlyTheCounterStartsABreak() {
+        var t = AdBreakTracker()
+        t.card = ProgramCard(title: "SNL", kind: .sketchComedy, service: "Peacock")
+        for i in 0..<5 { t.add(v(.program, Double(i) * 2)) }
+        // A parody commercial: the model says AD several times, but there's no counter.
+        var out: AdBreakTracker.Output!
+        for i in 0..<6 { out = t.add(v(.ad, 10 + Double(i) * 2, conf: 0.9)) }
+        XCTAssertEqual(out.phase, .program)
+        XCTAssertTrue(out.reason.contains("no ad counter"))
+        // A real break: the service's counter.
+        out = t.addCounter("Ad 0:30", remainingSeconds: 30, at: 30)
+        XCTAssertEqual(out.phase, .adBreak)
+        // Program-looking frames inside the countdown don't end it.
+        for i in 0..<4 { out = t.add(v(.program, 32 + Double(i) * 2)) }
+        XCTAssertEqual(out.phase, .adBreak)
+        // Counter gone and the countdown over: back to the program.
+        out = t.output(at: 63)
+        XCTAssertEqual(out.phase, .program)
+    }
+
+    func testLiveNonSportsNeedsThreeAdAnswers() {
+        var t = AdBreakTracker()
+        t.card = ProgramCard(title: "Evening News", kind: .news, service: "NBC")
+        for i in 0..<5 { t.add(v(.program, Double(i) * 2)) }
+        t.add(v(.ad, 10)); t.add(v(.ad, 12))
+        XCTAssertEqual(t.phase, .program, "two isn't enough for news")
+        t.add(v(.ad, 14))
+        XCTAssertEqual(t.phase, .adBreak)
+    }
+
+    func testLiveCounterStartsABreakAtOnce() {
+        var t = AdBreakTracker()
+        t.card = ProgramCard(title: "Game", kind: .liveSports)
+        for i in 0..<5 { t.add(v(.program, Double(i) * 2)) }
+        XCTAssertEqual(t.addCounter("Ad 1 of 3", remainingSeconds: nil, at: 10).phase, .adBreak)
+    }
+}
