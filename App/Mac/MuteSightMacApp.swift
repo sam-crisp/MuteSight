@@ -88,6 +88,13 @@ final class MacController: ObservableObject {
         refreshCameras()
         updateAccessText()
         Task { await loadModel() }
+        // Finish the session recording (log and video) when the app quits.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.recorder?.finish(wait: true)
+                self?.recorder = nil
+            }
+        }
         // For testing and measuring: `open MuteSight.app --args -autoplay /path/to/clip.mov` plays a recording at launch.
         if let path = UserDefaults.standard.string(forKey: "autoplay") {
             Task { @MainActor in self.startVideo(url: URL(fileURLWithPath: path)) }

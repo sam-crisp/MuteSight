@@ -29,6 +29,8 @@ public final class TVVideoWriter {
             kCVPixelBufferHeightKey as String: Int(size.height),
         ])
         writer.add(input)
+        // Write in 10 s fragments, so a file cut short (the app quit, a crash) still plays up to its last fragment.
+        writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
     }
 
     public func append(_ image: CGImage, at time: Double) {

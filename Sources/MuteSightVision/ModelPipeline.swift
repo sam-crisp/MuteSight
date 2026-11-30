@@ -195,7 +195,7 @@ public final class ModelPipeline {
     // MARK: - Ad counter
 
     private func scanCounter(_ frame: AnalysisFrame, quad: ScreenQuad?) {
-        guard quad != nil, locator.status == .locked else { return }
+        guard quad != nil, locator.status == .locked || locator.status == .manual else { return }
         var items: [TextItem] = []
         if options.counterScanInterval > 0, frame.time - lastScanAt >= options.counterScanInterval {
             lastScanAt = frame.time
@@ -254,7 +254,7 @@ public final class ModelPipeline {
     private enum Next { case ask(Question), reuse(JudgeVerdict) }
 
     private func makeQuestion(_ frame: AnalysisFrame, quad: ScreenQuad?) -> Next? {
-        guard judge != nil, quad != nil, locator.status == .locked else { return nil }
+        guard judge != nil, quad != nil, locator.status == .locked || locator.status == .manual else { return nil }
         let out = tracker.output(at: frame.time)
         let identifyNow = identifyDue(at: frame.time, phase: out.phase)
         if judgePaused && !identifyNow { return nil }

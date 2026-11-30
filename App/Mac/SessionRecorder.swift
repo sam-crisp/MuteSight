@@ -7,11 +7,11 @@ import UniformTypeIdentifiers
 
 /// Saves every watching session so it can be replayed and tuned later:
 /// ~/Library/Application Support/MuteSight/Sessions/<date-time>/
-///   tv.mp4         the straightened TV picture, every analyzed frame (960x540)
+///   tv.mov         the straightened TV picture, every analyzed frame (960x540)
 ///   model/*.png    every image sent to the model
 ///   log.jsonl      one line per second (decision, mode, counter, card) plus every model answer and every text read
 ///                  by the ad-counter scans (with where it was on screen)
-/// Replay with: mutesight-replay tv.mp4 --crop 0,0,1,1 --judge
+/// Replay with: mutesight-replay tv.mov --crop 0,0,1,1 --judge
 final class SessionRecorder: @unchecked Sendable {
     let directory: URL
     private let queue = DispatchQueue(label: "mutesight.recorder")
@@ -32,7 +32,7 @@ final class SessionRecorder: @unchecked Sendable {
         do {
             try fm.createDirectory(at: directory.appendingPathComponent("model"), withIntermediateDirectories: true)
         } catch { return nil }
-        video = try? TVVideoWriter(url: directory.appendingPathComponent("tv.mp4"), size: CGSize(width: 960, height: 540))
+        video = try? TVVideoWriter(url: directory.appendingPathComponent("tv.mov"), size: CGSize(width: 960, height: 540))
         let logURL = directory.appendingPathComponent("log.jsonl")
         fm.createFile(atPath: logURL.path, contents: nil)
         log = try? FileHandle(forWritingTo: logURL)
@@ -72,14 +72,18 @@ final class SessionRecorder: @unchecked Sendable {
         }
     }
 
-    func finish() {
+    /// Closes the log and the video. `wait`: block until done (when the app is quitting).
+    func finish(wait: Bool = false) {
+        let done = DispatchSemaphore(value: 0)
         queue.async { [self] in
             write(["event": "end"])
             try? log?.close()
-            let done = DispatchSemaphore(value: 0)
-            Task { await video?.finish(); done.signal() }
-            done.wait()
+            let videoDone = DispatchSemaphore(value: 0)
+            Task.detached { await self.video?.finish(); videoDone.signal() }
+            _ = videoDone.wait(timeout: .now() + 5)
+            done.signal()
         }
+        if wait { _ = done.wait(timeout: .now() + 6) }
     }
 
     private func write(_ object: [String: Any]) {
