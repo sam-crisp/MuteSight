@@ -154,6 +154,18 @@ func runModelOnly() async {
     let analysisFPS = option("--fps").flatMap(Double.init) ?? 2
     let source = VideoFileSource(url: URL(fileURLWithPath: path), fps: analysisFPS, realtime: false,
                                  startAt: option("--start").flatMap(Double.init) ?? 0)
+    source.classifySound = true
+    if args.contains("--no-counter") { options.counterScanInterval = 0 }
+    if args.contains("--no-same-check") { options.sameProgramCheck = false }
+    pipeline.options = options
+    if let watching = option("--watching") {
+        // Like typing "Watching:" in the app; the kind and mode can follow after a comma: "SNL,sketch comedy,on-demand".
+        let parts = watching.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        var card = ProgramCard(title: parts[0], fromUser: true)
+        if parts.count > 1, let k = ProgramCard.Kind(rawValue: parts[1]) { card.kind = k }
+        if parts.count > 2, let m = ProgramCard.Mode(rawValue: parts[2]) { card.modeOverride = m }
+        pipeline.setUserCard(card)
+    }
     let usageStart = cpuSeconds()
     var lastSecond = -1
     var scored = 0, agreed = 0, mismatches: [String] = []
@@ -196,7 +208,8 @@ func runModelOnly() async {
             lastSecond = second
             let tr = out.tracker
             print(String(format: "%5.1f  %-9@ %3.0f%%  %+.2f  %@", frame.time, tr.phase.rawValue as NSString, tr.confidence * 100,
-                         tr.evidence, tr.reason as NSString))
+                         tr.evidence, tr.reason as NSString)
+                  + (verbose && !out.audioClasses.isEmpty ? "  [audio: " + out.audioClasses.joined(separator: ", ") + "]" : ""))
             if let truth = truthLabel(at: frame.time) {
                 scored += 1
                 let predicted = tr.phase == .program ? "content" : tr.phase == .adBreak ? "ad" : "unsure"
@@ -210,12 +223,20 @@ func runModelOnly() async {
     let minutes = max(1e-6, (last - (first ?? 0)) / 60)
     print("\nPhase changes:")
     for e in pipeline.events { print(String(format: "  %6.1fs  %@", e.time, e.message as NSString)) }
-    if let id = pipeline.programIdentity { print("Program identity: \(id)") }
+    if let c = pipeline.card {
+        print("Program card: \(c.title) · \(c.kind.rawValue) · \(c.service ?? "service unknown") · \(c.mode.rawValue)"
+              + (c.look.map { " · looks like: \($0)" } ?? ""))
+    }
     let ms = modelSeconds.sorted()
-    print(String(format: "\nModel: %d calls, %d reused answers over %.1f min = %.1f calls/min; seconds per call median %.2f, p95 %.2f, total %.0f s",
-                 pipeline.modelCalls, pipeline.reusedAnswers, minutes, Double(pipeline.modelCalls) / minutes,
+    let st = pipeline.stats
+    print(String(format: "\nModel: %d calls over %.1f min = %.1f calls/min (%d judge, %d identify, %d same-program checks, %d overrides); %d reused answers",
+                 st.modelCalls, minutes, Double(st.modelCalls) / minutes, st.judgeCalls, st.identifyCalls,
+                 st.sameProgramChecks, st.sameProgramOverrides, st.reusedAnswers))
+    print(String(format: "Judge seconds per call median %.2f, p95 %.2f; judge total %.0f s",
                  ms.isEmpty ? 0 : ms[ms.count / 2], ms.isEmpty ? 0 : ms[min(ms.count - 1, Int(Double(ms.count) * 0.95))],
                  modelSeconds.reduce(0, +)))
+    print(String(format: "Counter scan: %d scans, %.2f s total, %.0f ms each", st.counterScans, st.counterScanSeconds,
+                 st.counterScans > 0 ? st.counterScanSeconds / Double(st.counterScans) * 1000 : 0))
     print(String(format: "CPU time (this process, all threads): %.1f s for %.1f min of video = %.1f CPU-s per video minute",
                  cpu, minutes, cpu / minutes))
     let ps = processing.sorted()

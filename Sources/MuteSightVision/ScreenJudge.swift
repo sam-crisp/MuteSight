@@ -12,6 +12,12 @@ public protocol ScreenJudge: Sendable {
     func setProgramIdentity(_ identity: String?) async
     /// A few words on what program is on, or nil when the judge can't say.
     func describeProgram(_ image: CGImage) async throws -> String?
+    /// The program card's sentences for the prompt (title, kind, rules, audio).
+    func setContext(_ context: String?) async
+    /// Title, kind, service, live / on-demand and look, read from one frame.
+    func identify(_ image: CGImage) async throws -> ProgramCard?
+    /// A reference frame from confident program time vs the current one. True = same program, false = commercial.
+    func sameProgram(reference: CGImage, current: CGImage, title: String) async throws -> Bool?
 }
 
 extension ScreenJudge {
@@ -19,4 +25,7 @@ extension ScreenJudge {
     /// Judges that can't use it ignore it.
     public func setProgramIdentity(_ identity: String?) async {}
     public func describeProgram(_ image: CGImage) async throws -> String? { nil }
+    public func setContext(_ context: String?) async {}
+    public func identify(_ image: CGImage) async throws -> ProgramCard? { nil }
+    public func sameProgram(reference: CGImage, current: CGImage, title: String) async throws -> Bool? { nil }
 }

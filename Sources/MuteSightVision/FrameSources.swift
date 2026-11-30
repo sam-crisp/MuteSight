@@ -9,11 +9,14 @@ public struct AnalysisFrame: @unchecked Sendable {
     public var time: Double
     /// Room loudness at this moment, dBFS, when the source has audio.
     public var audioLevelDB: Double?
+    /// Sounds heard around this moment ("laughter", "music"), when the source classifies its audio.
+    public var audioClasses: [String]?
 
-    public init(image: CIImage, time: Double, audioLevelDB: Double?) {
+    public init(image: CIImage, time: Double, audioLevelDB: Double?, audioClasses: [String]? = nil) {
         self.image = image
         self.time = time
         self.audioLevelDB = audioLevelDB
+        self.audioClasses = audioClasses
     }
 }
 
@@ -35,6 +38,8 @@ public final class VideoFileSource: FrameSource {
     public var maxDimension: CGFloat
     /// Seconds into the clip to start at.
     public var startAt: Double
+    /// Classify the clip's sound (laughter, music, …) up front and attach it to frames.
+    public var classifySound = false
     private var reader: FileFrameReader?
 
     public init(url: URL, fps: Double = 4, realtime: Bool = true, maxDimension: CGFloat = 1920, startAt: Double = 0) {
@@ -50,7 +55,8 @@ public final class VideoFileSource: FrameSource {
     }
 
     public func frames() -> AsyncStream<AnalysisFrame> {
-        let reader = FileFrameReader(url: url, fps: fps, realtime: realtime, maxDimension: maxDimension, startAt: startAt)
+        let reader = FileFrameReader(url: url, fps: fps, realtime: realtime, maxDimension: maxDimension, startAt: startAt,
+                                     classifySound: classifySound)
         self.reader = reader
         return AsyncStream(unfolding: { await reader.next() })
     }
@@ -62,6 +68,8 @@ actor FileFrameReader {
     let realtime: Bool
     let maxDimension: CGFloat
     let startAt: Double
+    let classifySound: Bool
+    private var sounds = SoundTimeline(entries: [])
     private var prepared = false
     private var cancelled = false
     private var generator: AVAssetImageGenerator?
@@ -70,7 +78,8 @@ actor FileFrameReader {
     private var nextTime: Double
     private var clock = Date()
 
-    init(url: URL, fps: Double, realtime: Bool, maxDimension: CGFloat, startAt: Double) {
+    init(url: URL, fps: Double, realtime: Bool, maxDimension: CGFloat, startAt: Double, classifySound: Bool) {
+        self.classifySound = classifySound
         self.url = url
         self.fps = fps
         self.realtime = realtime
@@ -91,6 +100,7 @@ actor FileFrameReader {
                 let asset = AVURLAsset(url: url)
                 duration = try await asset.load(.duration).seconds
                 levels = (try? await AudioLevels.load(asset: asset)) ?? levels
+                if classifySound { sounds = SoundClassifier.timeline(of: url) }
                 let generator = AVAssetImageGenerator(asset: asset)
                 generator.appliesPreferredTrackTransform = true
                 generator.maximumSize = CGSize(width: maxDimension, height: maxDimension)
@@ -113,7 +123,8 @@ actor FileFrameReader {
             let (cgImage, actual) = try await generator.image(at: CMTime(seconds: nextTime, preferredTimescale: 600))
             let time = actual.seconds.isFinite ? actual.seconds : nextTime
             nextTime += 1 / fps
-            return AnalysisFrame(image: CIImage(cgImage: cgImage), time: time, audioLevelDB: levels.level(at: time))
+            return AnalysisFrame(image: CIImage(cgImage: cgImage), time: time, audioLevelDB: levels.level(at: time),
+                                 audioClasses: classifySound ? sounds.classes(at: time) : nil)
         } catch {
             FileHandle.standardError.write(Data("VideoFileSource: \(error)\n".utf8))
             return nil
@@ -291,6 +302,8 @@ public final class MacCameraSource: NSObject, FrameSource, AVCaptureVideoDataOut
     public var fps: Double
     public private(set) var cameraName = ""
     public private(set) var microphoneName = ""
+    /// Classifies the microphone's sound (laughter, applause, music) for the model's prompt.
+    public let sounds = SoundClassifier()
     /// Video frames the camera has delivered (for the UI: shows whether the camera is really running).
     public var framesReceived: Int { lock.withLock { received } }
     private var received = 0
@@ -387,6 +400,7 @@ public final class MacCameraSource: NSObject, FrameSource, AVCaptureVideoDataOut
         if output is AVCaptureAudioDataOutput {
             let power = connection.audioChannels.map { Double($0.averagePowerLevel) }
             if let loudest = power.max() { lock.withLock { micDB = loudest } }
+            sounds.append(sampleBuffer)
             return
         }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
@@ -400,7 +414,8 @@ public final class MacCameraSource: NSObject, FrameSource, AVCaptureVideoDataOut
             return (continuation, t, micDB)
         }
         guard let cont else { return }
-        cont.yield(AnalysisFrame(image: CIImage(cvPixelBuffer: pixelBuffer), time: time, audioLevelDB: db))
+        cont.yield(AnalysisFrame(image: CIImage(cvPixelBuffer: pixelBuffer), time: time, audioLevelDB: db,
+                                 audioClasses: sounds.currentClasses))
     }
 }
 #endif

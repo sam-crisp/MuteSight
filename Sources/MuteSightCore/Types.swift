@@ -114,6 +114,8 @@ public struct JudgeVerdict: Equatable, Codable, Sendable {
         public var smallPrint: Bool?
         /// A few words on what program this is (sport, teams, show, network), when visible.
         public var programHint: String?
+        /// The model mentioned the streaming service's "Ad" badge or countdown.
+        public var adBadge: Bool?
         /// Cues the model didn't answer directly, read from its reason ("…a scoreboard…", "…the Allstate logo…").
         public func fillingIn(from reason: String) -> Cues {
             let r = reason.lowercased()
@@ -123,6 +125,7 @@ public struct JudgeVerdict: Equatable, Codable, Sendable {
             if c.networkBug == nil, has(["espn", "network logo", "channel logo"]) { c.networkBug = true }
             if c.brandLogo == nil, has(["logo", "brand", "tagline", "slogan"]), !has(["network logo", "channel logo"]) { c.brandLogo = true }
             if c.smallPrint == nil, has(["$", "www", ".com", "phone number", "price", "fine print", "disclaimer", "offer"]) { c.smallPrint = true }
+            if c.adBadge == nil, has(["ad counter", "ad badge", "'ad'", "\"ad\"", "ad label", "ad countdown", "ad timer"]) { c.adBadge = true }
             return c
         }
 

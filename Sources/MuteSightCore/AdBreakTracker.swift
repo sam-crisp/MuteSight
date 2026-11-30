@@ -125,7 +125,7 @@ public struct AdBreakTracker: Sendable {
             programRunMatched = 0
         }
         let left = counterEndsAt.map { String(format: ", %.0f s left", max(0, $0 - time)) } ?? ""
-        lastReason = "Ad counter \"\(text)\"" + left
+        lastReason = "Ad counter: \(text)" + left
         return output(at: time)
     }
 
@@ -219,7 +219,7 @@ public struct AdBreakTracker: Sendable {
             let counterHolding = counterSeenAt.map { v.time - $0 <= config.counterHold } ?? false
                 || counterEndsAt.map { v.time <= $0 + config.counterGrace } ?? false
             if counterHolding {
-                lastReason = counterText.map { "Ad counter \"\($0)\"" } ?? lastReason
+                lastReason = counterText.map { "Ad counter: \($0)" } ?? lastReason
             } else if mode == .onDemand && counterSeenAt != nil {
                 lastReason = String(format: "Ad break, %.0f s: waiting for the ad counter to finish", elapsed)
             } else if programRun >= needed && evidence < 0 {

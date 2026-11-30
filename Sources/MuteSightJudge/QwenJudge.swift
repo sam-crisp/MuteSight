@@ -49,6 +49,56 @@ public actor QwenJudge: ScreenJudge {
             + "Then give a short reason."
     }
 
+    /// Program card context (title, kind, service, rules by kind, audio), when known. Replaces programIdentity.
+    public var context: String?
+    public func setContext(_ context: String?) { self.context = context }
+
+    static func contextPrompt(_ context: String) -> String {
+        "These frames are consecutive moments from a TV, filmed by a phone. " + context
+            + " Is the TV showing the PROGRAM, an AD (commercial), or a PROMO (trailer / network promo)? "
+            + "Answer with exactly one word first: PROGRAM, AD or PROMO. Then give a short reason."
+    }
+
+    public static let identifyPrompt =
+        "This is a TV screen filmed by a phone. Identify what is on. Read any title card, the streaming service's "
+        + "menus or logo, and the channel logo. Answer in exactly five short lines:\n"
+        + "Title: the show or movie name, or the sport and teams\n"
+        + "Kind: one of live sports, news, sketch comedy, sitcom, talk show, drama, movie, kids, reality, other\n"
+        + "Service: the streaming service or channel, or unknown\n"
+        + "Live: yes if it is a live broadcast (LIVE badge, scorebug, channel logo), no if on-demand streaming\n"
+        + "Look: a few words on how it looks (set, cast, letterbox, logos)"
+
+    public static func samePrompt(title: String) -> String {
+        "Two pictures of the same TV, filmed by a phone. The first is from the program \(title). Is the second one "
+            + "still the SAME program (including its sketches, parodies or scenes), or a real COMMERCIAL break? "
+            + "Answer with exactly one word first: SAME or COMMERCIAL. Then give a short reason."
+    }
+
+    /// Reads the title, kind, service, live / on-demand and look from one frame.
+    public func identify(_ image: CGImage) async throws -> ProgramCard? {
+        try await load()
+        guard let container else { return nil }
+        let session = ChatSession(container, generateParameters: GenerateParameters(maxTokens: 80, temperature: 0),
+                                  processing: .init(resize: CGSize(width: image.width, height: image.height)))
+        let reply = try await session.respond(to: Self.identifyPrompt, image: .ciImage(CIImage(cgImage: image)))
+        return ProgramCard.parseIdentify(reply)
+    }
+
+    /// Compares a reference frame from confident program time with the current frame. True = same program.
+    public func sameProgram(reference: CGImage, current: CGImage, title: String) async throws -> Bool? {
+        try await load()
+        guard let container else { return nil }
+        let session = ChatSession(container, generateParameters: GenerateParameters(maxTokens: 24, temperature: 0),
+                                  processing: .init(resize: CGSize(width: current.width, height: current.height)))
+        let reply = try await session.respond(to: Self.samePrompt(title: title),
+                                              images: [.ciImage(CIImage(cgImage: reference)), .ciImage(CIImage(cgImage: current))],
+                                              videos: [], audios: [])
+        let lower = reply.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("same") { return true }
+        if lower.hasPrefix("commercial") { return false }
+        return nil
+    }
+
     public static let describePrompt =
         "This is a TV screen filmed by a phone. In at most 8 words, what program is on: the sport and teams, or the "
         + "show's name, and the network if a logo is visible? Answer with just those words."
@@ -123,7 +173,8 @@ public actor QwenJudge: ScreenJudge {
         switch style {
         case .rich: prompt = Self.prompt(programIdentity: programIdentity)
         case .short: prompt = Self.shortPrompt
-        case .shortWithProgram: prompt = Self.shortPrompt(programIdentity: programIdentity)
+        case .shortWithProgram:
+            prompt = context.map(Self.contextPrompt) ?? Self.shortPrompt(programIdentity: programIdentity)
         }
         let reply = try await session.respond(to: prompt, image: .ciImage(CIImage(cgImage: image)))
         let seconds = Date().timeIntervalSince(started)

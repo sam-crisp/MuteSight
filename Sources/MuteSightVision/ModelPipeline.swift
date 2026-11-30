@@ -3,15 +3,19 @@ import CoreImage
 import Foundation
 import MuteSightCore
 
-/// The lightweight, model-only pipeline: find and lock the TV, and every few seconds ask a vision-language model
-/// whether it's showing the program or an ad. The decision comes only from `AdBreakTracker` fed by the model's
-/// verdicts; no OCR, overlay detectors or fingerprints run here. The room's sound level is still tracked (cheap) so
-/// the sound dot and mute-press feedback keep working.
+/// The model-first pipeline the Mac app runs: find and lock the TV, know what's on (the program card), and every
+/// few seconds ask a vision-language model whether it's the program or an ad. `AdBreakTracker` decides.
 ///
-/// Saving work:
-/// - The model runs only while the TV is locked.
-/// - It's asked every `programInterval` s while the program is confidently on, every `suspiciousInterval` s otherwise.
-/// - If the TV picture has barely changed since the last question, the last answer is reused (no model call).
+/// - Program card: at the start the model identifies the program from a few frames (title, kind, service, live or
+///   on-demand, look), kept by majority vote; Sam can type it instead. Every question carries it, with rules by
+///   kind (parody sketches are part of a comedy show; streaming ads show an ad counter).
+/// - Ad counter: a light corner scan (about once a second, one corner at a time, hot corners every time) reads the
+///   streaming service's "Ad 0:45" badge. On-demand, only the counter starts a break.
+/// - Same-program check: when the model says AD on a program that isn't live sports, it's asked once more with a
+///   reference frame from earlier in the program ("same program or a commercial?"); the AD only counts if it agrees.
+/// - Sound: laughter, applause and music from Apple's sound classifier go into the prompt and the tracker.
+/// - Saving work: the model only runs while the TV is locked; every 5 s while the program is confidently on, 2 s
+///   otherwise; an unchanged picture reuses the last answer.
 public final class ModelPipeline {
     public struct Options: Sendable {
         public var programInterval = 5.0
@@ -21,8 +25,18 @@ public final class ModelPipeline {
         public var judgeSize = CGSize(width: 512, height: 288)
         /// Mean absolute difference (0...1) of a tiny gray thumbnail below which the picture counts as unchanged.
         public var unchangedBelow = 0.015
-        /// How often to settle the program identity from the model's hints (seconds).
-        public var identityEvery = 60.0
+        /// Identify answers to collect at the start before voting, and how often to identify again later.
+        public var identifyAtStart = 3
+        public var identifyEvery = 300.0
+        /// Re-identify when the tracker has been unsure this long.
+        public var reidentifyWhenUnsure = 20.0
+        /// Read the screen's corners for an ad counter this often (seconds); 0 turns it off.
+        public var counterScanInterval = 1.0
+        /// Ask "same program or commercial?" with a reference frame before counting an AD (not for live sports).
+        public var sameProgramCheck = true
+        /// Keep this many reference frames from confident program time, one every `referenceEvery` seconds.
+        public var referenceFrames = 5
+        public var referenceEvery = 30.0
         /// Also return a small picture of the whole camera frame (for drawing the TV outline).
         public var cameraPreviewWidth: CGFloat? = nil
         public init() {}
@@ -40,14 +54,27 @@ public final class ModelPipeline {
         public var screenStatus: ScreenLocator.Status
         public var screenQuad: ScreenQuad?
         public var cameraPreview: CGImage?
-        public var programIdentity: String?
+        public var card: ProgramCard?
+        public var programIdentity: String? { card?.title }
+        public var audioClasses: [String]
         public var sound: SoundEstimator.State
         public var soundLevelDB: Double?
         /// Sam pressed mute or unmute (heard as a sharp change in the room's loudness).
         public var muteEvent: MuteEvent?
-        public var modelCalls: Int
-        public var reusedAnswers: Int
+        public var stats: Stats
         public var processingSeconds: Double
+    }
+
+    /// What the model and the counter scan cost so far.
+    public struct Stats: Sendable {
+        public var judgeCalls = 0
+        public var reusedAnswers = 0
+        public var identifyCalls = 0
+        public var sameProgramChecks = 0
+        public var sameProgramOverrides = 0
+        public var counterScans = 0
+        public var counterScanSeconds = 0.0
+        public var modelCalls: Int { judgeCalls + identifyCalls + sameProgramChecks }
     }
 
     public var options: Options
@@ -55,20 +82,30 @@ public final class ModelPipeline {
     public var judge: ScreenJudge?
     public private(set) var tracker = AdBreakTracker()
     public private(set) var events: [StatusEvent] = []
-    public private(set) var modelCalls = 0
-    public private(set) var reusedAnswers = 0
-    public private(set) var programIdentity: String?
+    public private(set) var stats = Stats()
+    /// The program card in use: Sam's when set, otherwise the model's vote.
+    public var card: ProgramCard? { userCard ?? modelCard }
+    public private(set) var modelCard: ProgramCard?
+    /// What Sam typed ("Watching: SNL") and chose (live / on-demand). Thread-safe to set from the UI.
+    public func setUserCard(_ card: ProgramCard?) { userCardBox.set(card) }
 
     private let context = CIContext(options: [.cacheIntermediates: false])
-    private let state = JudgeState()
+    private let markerScanner: MarkerScanner
+    private let state = AskState()
+    private let userCardBox = CardBox()
+    private var userCard: ProgramCard?
     private var lastAskedAt = -Double.infinity
     private var lastThumb: [Float]?
     private var lastVerdict: JudgeVerdict?
-    private var hints: [(time: Double, hint: String)] = []
-    private var lastAskedImage: CGImage?
-    private let pendingDescription = DescriptionBox()
-    private var lastIdentityAt: Double?
+    private var identifyAnswers: [ProgramCard] = []
+    private var lastIdentifyAt: Double?
+    private var unsureSince: Double?
+    private var references: [(time: Double, image: CGImage)] = []
+    private var lastScanAt = -Double.infinity
+    private var counterSpot: (time: Double, box: NormRect)?
+    private var audioClasses: [String] = []
     private var lastPhase: AdBreakTracker.Phase = .unsure
+    private var lastMode: ProgramCard.Mode?
     private var sound = SoundEstimator()
     private var muteDetector = MuteStepDetector()
 
@@ -76,79 +113,105 @@ public final class ModelPipeline {
         self.options = options
         self.locator = locator
         self.judge = judge
+        let scanner = MarkerScanner()
+        scanner.renderSize = CGSize(width: 1920, height: 1080)  // light: a 1080p camera has no more detail than this
+        self.markerScanner = scanner
     }
 
-    /// The judge runs in the background; its answer is used on a later frame.
+    // MARK: - Frames
+
+    /// The model runs in the background; its answers are used on a later frame.
     public func process(_ frame: AnalysisFrame) -> Output {
         let started = Date()
-        let quad = locator.locate(frame.image, at: frame.time)
+        let quad = prepare(frame)
         var input: CGImage?
-        var verdict: JudgeVerdict?
-        if let ask = prepareQuestion(frame, quad: quad) {
-            switch ask {
-            case .reuse(let v): verdict = v
-            case .ask(let image):
-                input = image
-                if let judge, state.tryStart(at: frame.time, interval: 0) {
-                    modelCalls += 1
-                    let st = state, time = frame.time
-                    Task.detached(priority: .utility) {
-                        do { st.finish(verdict: try await judge.judge(image, at: time), error: nil) }
-                        catch { st.finish(verdict: nil, error: error.localizedDescription) }
-                    }
+        var reused: JudgeVerdict?
+        if let question = makeQuestion(frame, quad: quad) {
+            switch question {
+            case .reuse(let v): reused = v
+            case .ask(let q):
+                input = q.image
+                if let judge, state.tryStart() {
+                    let st = state
+                    Task.detached(priority: .utility) { st.finish(await Self.ask(q, judge: judge)) }
                 }
             }
         }
-        if verdict == nil { verdict = state.takeNew() }
-        let out = finish(frame, quad: quad, verdict: verdict, input: input, started: started)
-        if let judge, let image = identityImageIfDue(out) {
-            modelCalls += 1
-            let box = pendingDescription
-            Task.detached(priority: .utility) { box.set(try? await judge.describeProgram(image)) }
-        }
-        return out
+        let answer: Answer? = state.take()
+        return finish(frame, quad: quad, reused: reused, answer: answer, input: input, started: started)
     }
 
     /// Waits for the model when it's asked, so a replay gives the same answers every time.
     public func processAwaitingJudge(_ frame: AnalysisFrame) async -> Output {
         let started = Date()
-        let quad = locator.locate(frame.image, at: frame.time)
+        let quad = prepare(frame)
         var input: CGImage?
-        var verdict: JudgeVerdict?
-        if let ask = prepareQuestion(frame, quad: quad) {
-            switch ask {
-            case .reuse(let v): verdict = v
-            case .ask(let image):
-                input = image
-                if let judge, state.tryStart(at: frame.time, interval: 0) {
-                    modelCalls += 1
-                    do { state.finish(verdict: try await judge.judge(image, at: frame.time), error: nil) }
-                    catch { state.finish(verdict: nil, error: error.localizedDescription) }
-                    verdict = state.takeNew()
-                }
+        var reused: JudgeVerdict?
+        var answer: Answer?
+        if let question = makeQuestion(frame, quad: quad) {
+            switch question {
+            case .reuse(let v): reused = v
+            case .ask(let q):
+                input = q.image
+                if let judge { answer = await Self.ask(q, judge: judge) }
             }
         }
-        let out = finish(frame, quad: quad, verdict: verdict, input: input, started: started)
-        if let judge, let image = identityImageIfDue(out) {
-            modelCalls += 1
-            pendingDescription.set(try? await judge.describeProgram(image))
+        return finish(frame, quad: quad, reused: reused, answer: answer, input: input, started: started)
+    }
+
+    private func prepare(_ frame: AnalysisFrame) -> ScreenQuad? {
+        if let c = userCardBox.take() {
+            userCard = c
+            applyCard(at: frame.time)
         }
-        return out
+        if let classes = frame.audioClasses { audioClasses = classes }
+        let quad = locator.locate(frame.image, at: frame.time)
+        scanCounter(frame, quad: quad)
+        return quad
     }
 
-    /// While the program is confidently on, ask "what program is this?" about once a minute.
-    private func identityImageIfDue(_ out: Output) -> CGImage? {
-        guard let v = out.verdict, !v.reused, v.label == .program, v.confidence >= 0.7, out.tracker.phase == .program,
-              let image = lastAskedImage else { return nil }
-        if let last = lastIdentityAt, out.time - last < options.identityEvery { return nil }
-        lastIdentityAt = out.time
-        return image
+    // MARK: - Ad counter
+
+    private func scanCounter(_ frame: AnalysisFrame, quad: ScreenQuad?) {
+        guard options.counterScanInterval > 0, quad != nil, locator.status == .locked,
+              frame.time - lastScanAt >= options.counterScanInterval else { return }
+        lastScanAt = frame.time
+        let started = Date()
+        let screen = locator.rectify(frame.image, quad: quad, size: markerScanner.renderSize)
+        let scan = markerScanner.scan(screen, at: frame.time)
+        stats.counterScans += 1
+        stats.counterScanSeconds += Date().timeIntervalSince(started)
+        let hint = counterSpot.flatMap { frame.time - $0.time < 60 ? $0.box : nil }
+        for m in MarkerParser.parse(scan.items, counterHint: hint) where m.kind == .adCounter || m.kind == .skipAd {
+            if m.kind == .adCounter { counterSpot = (frame.time, m.box) }
+            tracker.addCounter(m.summary, remainingSeconds: m.remainingSeconds, at: frame.time)
+        }
     }
 
-    private enum Question { case ask(CGImage), reuse(JudgeVerdict) }
+    // MARK: - Questions
 
-    /// Whether to ask the model on this frame, and with what image (or reuse the last answer).
-    private func prepareQuestion(_ frame: AnalysisFrame, quad: ScreenQuad?) -> Question? {
+    private struct Question: @unchecked Sendable {
+        var image: CGImage
+        var time: Double
+        var context: String?
+        var identify: Bool
+        /// Set when the answer should be double-checked against a reference frame if it says AD.
+        var reference: CGImage?
+        var title: String?
+    }
+
+    private struct Answer: @unchecked Sendable {
+        var verdict: JudgeVerdict?
+        var error: String?
+        var identified: ProgramCard?
+        var identifyAsked = false
+        var sameChecked = false
+        var overridden = false
+    }
+
+    private enum Next { case ask(Question), reuse(JudgeVerdict) }
+
+    private func makeQuestion(_ frame: AnalysisFrame, quad: ScreenQuad?) -> Next? {
         guard judge != nil, quad != nil, locator.status == .locked else { return nil }
         let out = tracker.output(at: frame.time)
         let calm = out.phase == .program && out.evidence < -0.3
@@ -160,26 +223,93 @@ public final class ModelPipeline {
         lastAskedAt = frame.time
         let thumb = Self.thumbnail(image)
         defer { lastThumb = thumb }
-        if let last = lastThumb, let v = lastVerdict, Self.difference(last, thumb) < options.unchangedBelow {
-            reusedAnswers += 1
+        let identify = identifyDue(at: frame.time, phase: out.phase)
+        if !identify, let last = lastThumb, let v = lastVerdict, Self.difference(last, thumb) < options.unchangedBelow {
+            stats.reusedAnswers += 1
             var again = v
             again.time = frame.time
             again.seconds = 0
             again.reused = true
             return .reuse(again)
         }
-        lastAskedImage = image
-        return .ask(image)
+        let card = self.card
+        let check = options.sameProgramCheck && card != nil && card?.kind != .liveSports
+        return .ask(Question(image: image, time: frame.time,
+                             context: card?.promptContext(audio: audioClasses),
+                             identify: identify,
+                             reference: check ? references.last?.image : nil,
+                             title: card?.title))
     }
 
-    private func finish(_ frame: AnalysisFrame, quad: ScreenQuad?, verdict: JudgeVerdict?, input: CGImage?,
-                        started: Date) -> Output {
+    private func identifyDue(at t: Double, phase: AdBreakTracker.Phase) -> Bool {
+        guard userCard == nil else { return false }
+        if phase == .unsure { unsureSince = unsureSince ?? t } else { unsureSince = nil }
+        if identifyAnswers.count < options.identifyAtStart { return true }
+        if let u = unsureSince, t - u >= options.reidentifyWhenUnsure, (lastIdentifyAt.map { t - $0 >= options.reidentifyWhenUnsure } ?? true) {
+            return true
+        }
+        if phase == .program, let last = lastIdentifyAt, t - last >= options.identifyEvery { return true }
+        return false
+    }
+
+    /// Runs one round of questions (no pipeline state is touched here, so it can run in the background).
+    private static func ask(_ q: Question, judge: ScreenJudge) async -> Answer {
+        var a = Answer()
+        await judge.setContext(q.context)
+        do {
+            var v = try await judge.judge(q.image, at: q.time)
+            if v.label != .program, let reference = q.reference, let title = q.title {
+                a.sameChecked = true
+                if (try? await judge.sameProgram(reference: reference, current: q.image, title: title)) == true {
+                    // Same program (a sketch or parody): don't count this AD.
+                    v = JudgeVerdict(label: .program, confidence: 0.6, clues: "Same program as earlier: " + v.clues,
+                                     time: v.time, seconds: v.seconds, cues: v.cues)
+                    a.overridden = true
+                }
+            }
+            a.verdict = v
+        } catch {
+            a.error = error.localizedDescription
+        }
+        if q.identify {
+            a.identifyAsked = true
+            a.identified = try? await judge.identify(q.image)
+        }
+        return a
+    }
+
+    // MARK: - Results
+
+    private func finish(_ frame: AnalysisFrame, quad: ScreenQuad?, reused: JudgeVerdict?, answer: Answer?,
+                        input: CGImage?, started: Date) -> Output {
         let t = frame.time
-        if let description = pendingDescription.take() { settleIdentity(description, at: t) }
+        if let a = answer {
+            if a.verdict != nil || a.error != nil { stats.judgeCalls += 1 }
+            if a.sameChecked { stats.sameProgramChecks += 1 }
+            if a.overridden {
+                stats.sameProgramOverrides += 1
+                events.append(StatusEvent(time: t, message: "Model said AD; same-program check says it's part of the show"))
+            }
+            if a.identifyAsked {
+                stats.identifyCalls += 1
+                lastIdentifyAt = t
+                if let c = a.identified { addIdentifyAnswer(c, at: t) }
+            }
+        }
+        let verdict = reused ?? answer?.verdict
         var trackerOut: AdBreakTracker.Output
         if let v = verdict {
             if !v.reused { lastVerdict = v }
-            trackerOut = tracker.add(v, matchesProgram: matchesProgram(v.cues.programHint ?? v.clues))
+            let audience = audioClasses.contains { $0.contains("laugh") || $0.contains("applause") }
+            if v.cues.adBadge == true, !v.reused {
+                tracker.addCounter("Ad badge (seen by the model)", remainingSeconds: nil, at: t)
+            }
+            trackerOut = tracker.add(v, matchesProgram: matchesProgram(v.cues.programHint ?? v.clues), audience: audience)
+            if trackerOut.phase == .program, v.label == .program, v.confidence >= 0.8, !v.reused, let image = input,
+               references.last.map({ t - $0.time >= options.referenceEvery }) ?? true {
+                references.append((t, image))
+                if references.count > options.referenceFrames { references.removeFirst() }
+            }
         } else {
             trackerOut = tracker.output(at: t)
         }
@@ -196,41 +326,39 @@ public final class ModelPipeline {
             }
         }
         let (soundState, _, _) = sound.state(muteIconVisible: nil)
-        return Output(time: t, tracker: trackerOut, verdict: verdict, latestVerdict: lastVerdict ?? state.latest,
-                      judgeError: state.lastError, judgeInput: input, screenStatus: locator.status, screenQuad: quad,
-                      cameraPreview: cameraPreview(frame.image), programIdentity: programIdentity,
-                      sound: soundState, soundLevelDB: sound.levelDB, muteEvent: muteEvent,
-                      modelCalls: modelCalls, reusedAnswers: reusedAnswers,
+        return Output(time: t, tracker: trackerOut, verdict: verdict, latestVerdict: lastVerdict,
+                      judgeError: answer?.error, judgeInput: input, screenStatus: locator.status, screenQuad: quad,
+                      cameraPreview: cameraPreview(frame.image), card: card, audioClasses: audioClasses,
+                      sound: soundState, soundLevelDB: sound.levelDB, muteEvent: muteEvent, stats: stats,
                       processingSeconds: Date().timeIntervalSince(started))
     }
 
-    // MARK: - Program identity
+    // MARK: - Program card
 
-    private func settleIdentity(_ description: String?, at t: Double) {
-        guard let description, description.count >= 3 else { return }
-        hints.append((t, description))
-        hints.removeAll { t - $0.time > 600 }
-        // The most common description over the last ten minutes (ties: the latest).
-        var counts: [String: (count: Int, latest: Double, original: String)] = [:]
-        for h in hints {
-            let key = h.hint.lowercased()
-            let c = counts[key]
-            counts[key] = ((c?.count ?? 0) + 1, h.time, h.hint)
+    private func addIdentifyAnswer(_ c: ProgramCard, at t: Double) {
+        identifyAnswers.append(c)
+        if identifyAnswers.count > 7 { identifyAnswers.removeFirst() }
+        guard identifyAnswers.count >= min(2, options.identifyAtStart), let voted = ProgramCard.vote(identifyAnswers),
+              voted != modelCard else { return }
+        let changedTitle = voted.title.lowercased() != modelCard?.title.lowercased()
+        modelCard = voted
+        if changedTitle, userCard == nil {
+            events.append(StatusEvent(time: t, message: "Watching: \(voted.title) (\(voted.kind.rawValue), \(voted.mode.rawValue))"))
         }
-        guard let top = counts.values.max(by: { ($0.count, $0.latest) < ($1.count, $1.latest) }),
-              top.original != programIdentity else { return }
-        // Keep the current identity unless another description has been given more often.
-        if let current = programIdentity, let c = counts[current.lowercased()], c.count >= top.count { return }
-        let best = top.original
-        programIdentity = best
-        tracker.programIdentity = best
-        events.append(StatusEvent(time: t, message: "Watching: \(best)"))
-        if let judge { Task { await judge.setProgramIdentity(best) } }
+        applyCard(at: t)
+    }
+
+    private func applyCard(at t: Double) {
+        tracker.card = card
+        if let mode = card?.mode, mode != lastMode {
+            if lastMode != nil { events.append(StatusEvent(time: t, message: "Mode: \(mode.rawValue)")) }
+            lastMode = mode
+        }
     }
 
     /// Whether a model hint names the same program (enough shared words).
     func matchesProgram(_ hint: String?) -> Bool {
-        guard let hint, let id = programIdentity else { return false }
+        guard let hint, let id = card?.title else { return false }
         func words(_ s: String) -> Set<String> {
             Set(s.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count >= 3 })
         }
@@ -270,14 +398,33 @@ public final class ModelPipeline {
     }
 }
 
-/// The latest "what program is this?" answer, handed from the background task to the next frame.
-final class DescriptionBox: @unchecked Sendable {
+/// One background round of questions at a time; its answer is handed to the next frame.
+final class AskState: @unchecked Sendable {
     private let lock = NSLock()
-    private var value: String??
-    func set(_ v: String?) { lock.lock(); value = .some(v); lock.unlock() }
-    func take() -> String? {
+    private var inFlight = false
+    private var answer: Any?
+    func tryStart() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !inFlight else { return false }
+        inFlight = true
+        return true
+    }
+    func finish(_ a: Any) { lock.lock(); answer = a; inFlight = false; lock.unlock() }
+    func take<T>() -> T? {
+        lock.lock(); defer { lock.unlock() }
+        defer { answer = nil }
+        return answer as? T
+    }
+}
+
+/// Sam's program card, set from the UI thread and picked up on the next frame.
+final class CardBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: ProgramCard??
+    func set(_ c: ProgramCard?) { lock.lock(); value = .some(c); lock.unlock() }
+    func take() -> ProgramCard?? {
         lock.lock(); defer { lock.unlock() }
         defer { value = nil }
-        return value ?? nil
+        return value
     }
 }
