@@ -335,8 +335,8 @@ public final class MacCameraSource: NSObject, FrameSource, AVCaptureVideoDataOut
             throw NSError(domain: "MuteSight", code: 2, userInfo: [NSLocalizedDescriptionKey: "Can't use the camera \(camera.localizedName)"])
         }
         session.addInput(input)
-        // Choose the preset after the camera is attached: the best one this camera supports.
-        for preset in [AVCaptureSession.Preset.hd4K3840x2160, .hd1920x1080, .high] where session.canSetSessionPreset(preset) {
+        // Choose the preset after the camera is attached. 1080p is plenty for the model (it sees 512 px) and costs less than 4K.
+        for preset in [AVCaptureSession.Preset.hd1920x1080, .high] where session.canSetSessionPreset(preset) {
             session.sessionPreset = preset
             break
         }

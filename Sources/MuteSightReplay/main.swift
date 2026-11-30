@@ -20,7 +20,13 @@ import UniformTypeIdentifiers
 //   --library DIR       load the fingerprint library from DIR first and save it back at the end
 //   --no-markers        ignore ad counters and Skip / Continue buttons (to test the other signals)
 //   --presses LIST      pretend Sam pressed mute / unmute, e.g. "80:mute,104:unmute"
-//   --judge             ask Qwen2.5-VL-3B (on device, MLX) about the straightened TV every 2 s, waiting for each answer
+//   --judge             model-only mode (what the Mac app runs): Qwen2.5-VL-3B (on device, MLX) judges the locked,
+//                       straightened TV every 2-5 s and AdBreakTracker decides; no OCR / overlays / fingerprints.
+//                       Analyses 2 frames per second unless --fps is given. Waits for each answer (repeatable).
+//   --judge --full      the older full pipeline (markers, overlays, fingerprints) plus the judge every 2 s
+//   --judge-size N      long side of the model's image in model-only mode (default 512)
+//   --no-program-prompt model-only mode without "the program being watched is …" in the prompt
+//   --rich-prompt       model-only mode with the word-first + JSON cues prompt (worse on IMG_2662)
 //   --save-tv DIR       save every image sent to the judge (the auto-found, straightened TV at 768 px) as PNG
 //   --save-tv-video F   write the auto-found, straightened TV (every analyzed frame, 768x432) to an .mp4 or .mov
 //   --verbose           print OCR text when it is read (full screen and corner scans), and every judge answer
@@ -101,8 +107,9 @@ let tvVideo: TVVideoWriter? = option("--save-tv-video").map { path in
 }
 let saveTVDir = option("--save-tv")
 if let saveTVDir { try? FileManager.default.createDirectory(atPath: saveTVDir, withIntermediateDirectories: true) }
-if useJudge {
-    let judge = QwenJudge()
+let modelOnly = useJudge && !args.contains("--full")
+if useJudge && !modelOnly {
+    let judge = QwenJudge(style: .short)
     let loadStarted = Date()
     // Top-level await keeps the main thread free: model downloads report progress on the main actor.
     do { try await judge.load() } catch { fail("Could not load \(QwenJudge.modelID): \(error)") }
@@ -126,6 +133,113 @@ func savePNG(_ image: CGImage, to path: String) {
     guard let dest = CGImageDestinationCreateWithURL(url, UTType.png.identifier as CFString, 1, nil) else { return }
     CGImageDestinationAddImage(dest, image, nil)
     CGImageDestinationFinalize(dest)
+}
+
+if modelOnly {
+    await runModelOnly()
+    exit(0)
+}
+
+/// Model-only replay: the same pipeline the Mac app runs.
+func runModelOnly() async {
+    let side = option("--judge-size").flatMap(Double.init) ?? 512
+    let style: QwenJudge.Style = args.contains("--rich-prompt") ? .rich : args.contains("--no-program-prompt") ? .short : .shortWithProgram
+    let judge = QwenJudge(style: style, longSide: CGFloat(side))
+    let loadStarted = Date()
+    do { try await judge.load() } catch { fail("Could not load \(QwenJudge.modelID): \(error)") }
+    print(String(format: "Judge: %@ loaded in %.1f s", QwenJudge.modelID as NSString, Date().timeIntervalSince(loadStarted)))
+    var options = ModelPipeline.Options()
+    options.judgeSize = CGSize(width: side, height: (side * 9 / 16).rounded())
+    let pipeline = ModelPipeline(options: options, locator: locator, judge: judge)
+    let analysisFPS = option("--fps").flatMap(Double.init) ?? 2
+    let source = VideoFileSource(url: URL(fileURLWithPath: path), fps: analysisFPS, realtime: false,
+                                 startAt: option("--start").flatMap(Double.init) ?? 0)
+    let usageStart = cpuSeconds()
+    var lastSecond = -1
+    var scored = 0, agreed = 0, mismatches: [String] = []
+    var judgeScored = 0, judgeAgreed = 0, judgeMisses: [String] = []
+    var modelSeconds: [Double] = []
+    var first: Double?, last = 0.0
+    var processing: [Double] = []
+    print("time   phase     conf  evid   reason")
+    for await frame in source.frames() {
+        let out = await pipeline.processAwaitingJudge(frame)
+        processing.append(out.processingSeconds)
+        first = first ?? frame.time
+        last = frame.time
+        if let input = out.judgeInput, let saveTVDir {
+            savePNG(input, to: "\(saveTVDir)/tv_\(String(format: "%05.1f", frame.time)).png")
+        }
+        if let v = out.verdict {
+            if !v.reused { modelSeconds.append(v.seconds) }
+            if !v.reused, let truth = truthLabel(at: v.time) {
+                judgeScored += 1
+                let said = v.label == .program ? "content" : v.label == .promo ? "preview" : "ad"
+                if said == truth || (truth == "ad" && said == "preview") { judgeAgreed += 1 } else {
+                    judgeMisses.append(String(format: "%.1fs: expected %@, model said %@ (%@)", v.time, truth as NSString,
+                                              v.label.rawValue as NSString, String(v.clues.prefix(70)) as NSString))
+                }
+            }
+            if verbose {
+                let c = v.cues
+                func yn(_ b: Bool?) -> String { b.map { $0 ? "y" : "n" } ?? "-" }
+                print(String(format: "  [%.1fs] %@ %@ %.0f%% %.2fs bug %@ net %@ logo %@ print %@ hint \"%@\" · %@",
+                             v.time, v.reused ? "reused" : "model ", v.label.rawValue as NSString, v.confidence * 100,
+                             v.seconds, yn(c.scorebug), yn(c.networkBug), yn(c.brandLogo), yn(c.smallPrint),
+                             (c.programHint ?? "") as NSString, v.clues as NSString))
+            }
+        } else if let e = out.judgeError, out.judgeInput != nil {
+            print(String(format: "  [%.1fs] judge error: %@", frame.time, e as NSString))
+        }
+        let second = Int(frame.time)
+        if second != lastSecond {
+            lastSecond = second
+            let tr = out.tracker
+            print(String(format: "%5.1f  %-9@ %3.0f%%  %+.2f  %@", frame.time, tr.phase.rawValue as NSString, tr.confidence * 100,
+                         tr.evidence, tr.reason as NSString))
+            if let truth = truthLabel(at: frame.time) {
+                scored += 1
+                let predicted = tr.phase == .program ? "content" : tr.phase == .adBreak ? "ad" : "unsure"
+                if predicted == truth { agreed += 1 } else {
+                    mismatches.append(String(format: "%.0fs: expected %@, got %@", frame.time, truth as NSString, predicted as NSString))
+                }
+            }
+        }
+    }
+    let cpu = cpuSeconds() - usageStart
+    let minutes = max(1e-6, (last - (first ?? 0)) / 60)
+    print("\nPhase changes:")
+    for e in pipeline.events { print(String(format: "  %6.1fs  %@", e.time, e.message as NSString)) }
+    if let id = pipeline.programIdentity { print("Program identity: \(id)") }
+    let ms = modelSeconds.sorted()
+    print(String(format: "\nModel: %d calls, %d reused answers over %.1f min = %.1f calls/min; seconds per call median %.2f, p95 %.2f, total %.0f s",
+                 pipeline.modelCalls, pipeline.reusedAnswers, minutes, Double(pipeline.modelCalls) / minutes,
+                 ms.isEmpty ? 0 : ms[ms.count / 2], ms.isEmpty ? 0 : ms[min(ms.count - 1, Int(Double(ms.count) * 0.95))],
+                 modelSeconds.reduce(0, +)))
+    print(String(format: "CPU time (this process, all threads): %.1f s for %.1f min of video = %.1f CPU-s per video minute",
+                 cpu, minutes, cpu / minutes))
+    let ps = processing.sorted()
+    if !ps.isEmpty {
+        print(String(format: "Processing per frame (excluding model waits is not separated): median %.0f ms", ps[ps.count / 2] * 1000))
+    }
+    print("TV outline: \(locator.status.rawValue), replaced \(locator.changes) time(s)")
+    if judgeScored > 0 {
+        print(String(format: "Model alone vs labels: %d of %d answers (%.0f%%)", judgeAgreed, judgeScored,
+                     Double(judgeAgreed) / Double(judgeScored) * 100))
+        for m in judgeMisses.prefix(20) { print("  " + m) }
+    }
+    if labels != nil {
+        print(String(format: "\nAgreement with labels: %d of %d seconds (%.0f%%)", agreed, scored,
+                     scored > 0 ? Double(agreed) / Double(scored) * 100 : 0))
+        for m in mismatches.prefix(30) { print("  " + m) }
+    }
+}
+
+func cpuSeconds() -> Double {
+    var usage = rusage()
+    getrusage(RUSAGE_SELF, &usage)
+    return Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1e6
+        + Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1e6
 }
 
 print("time   phase    content  snd ad  prv brk spt net  logo  bar   audio  why")

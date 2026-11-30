@@ -75,6 +75,11 @@ public struct StatusSnapshot: Equatable, Sendable {
 public struct StatusEvent: Equatable, Sendable {
     public var time: Double
     public var message: String
+
+    public init(time: Double, message: String) {
+        self.time = time
+        self.message = message
+    }
 }
 
 /// Fuses all signals into the seven status dots. Pure logic: feed it `FrameSignals`, get a `StatusSnapshot`.

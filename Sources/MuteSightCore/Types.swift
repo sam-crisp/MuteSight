@@ -114,6 +114,18 @@ public struct JudgeVerdict: Equatable, Codable, Sendable {
         public var smallPrint: Bool?
         /// A few words on what program this is (sport, teams, show, network), when visible.
         public var programHint: String?
+        /// Cues the model didn't answer directly, read from its reason ("…a scoreboard…", "…the Allstate logo…").
+        public func fillingIn(from reason: String) -> Cues {
+            let r = reason.lowercased()
+            func has(_ words: [String]) -> Bool { words.contains { r.contains($0) } }
+            var c = self
+            if c.scorebug == nil, has(["scoreboard", "score bar", "scorebug", "score bug", "game clock"]) { c.scorebug = true }
+            if c.networkBug == nil, has(["espn", "network logo", "channel logo"]) { c.networkBug = true }
+            if c.brandLogo == nil, has(["logo", "brand", "tagline", "slogan"]), !has(["network logo", "channel logo"]) { c.brandLogo = true }
+            if c.smallPrint == nil, has(["$", "www", ".com", "phone number", "price", "fine print", "disclaimer", "offer"]) { c.smallPrint = true }
+            return c
+        }
+
         public init(scorebug: Bool? = nil, networkBug: Bool? = nil, brandLogo: Bool? = nil, smallPrint: Bool? = nil,
                     programHint: String? = nil) {
             self.scorebug = scorebug

@@ -8,8 +8,9 @@ import os
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// MuteSight for the Mac, for testing: an iPhone on a stand (Continuity Camera) watches the TV, and Qwen2.5-VL-3B
-/// runs on the Mac as an extra judge of program vs ad.
+/// MuteSight for the Mac: a camera (your iPhone on a stand through Continuity Camera, ideally) watches the TV, the
+/// app finds and locks onto the screen, and Qwen2.5-VL-3B running on this Mac decides program vs ad break.
+/// Only the model decides here: no OCR, logo or score-bar detectors, fingerprints or break timer.
 @main
 struct MuteSightMacApp: App {
     @StateObject private var controller = MacController()
@@ -19,7 +20,7 @@ struct MuteSightMacApp: App {
             MacContentView()
                 .environmentObject(controller)
                 .preferredColorScheme(.dark)
-                .frame(minWidth: 980, minHeight: 640)
+                .frame(minWidth: 980, minHeight: 620)
         }
     }
 }
@@ -45,37 +46,61 @@ final class MacController: ObservableObject {
     }
 
     @Published var modelState: ModelState = .checking
-    @Published var snapshot: StatusSnapshot?
-    @Published var screen: CGImage?
+    @Published var tracker: AdBreakTracker.Output?
+    @Published var programIdentity: String?
     @Published var judgeInput: CGImage?
     @Published var verdict: JudgeVerdict?
     @Published var judgeError: String?
     @Published var screenStatus: ScreenLocator.Status?
     @Published var cameraPreview: CGImage?
     @Published var screenQuad: ScreenQuad?
-    private var pipeline: AnalysisPipeline?
+    @Published var sound: SoundEstimator.State = .unknown
+    @Published var soundLevelDB: Double?
+    @Published var callsPerMinute: Double = 0
+    @Published var reusedAnswers = 0
     @Published var events: [StatusEvent] = []
     @Published var running = false
     @Published var sourceName = ""
     @Published var errorMessage: String?
     @Published var cameras: [AVCaptureDevice] = []
-    @Published var useJudge = true
     @Published var selectedCameraID: String?
     @Published var cameraAccess = ""
     /// What the camera is doing, in words ("Camera on, no TV in view yet", …).
     @Published var cameraStatus = ""
-    private var cameraSource: MacCameraSource?
-    private var watchdog: Task<Void, Never>?
-    let log = Logger(subsystem: "com.mutesight.mac", category: "camera")
 
-    let judge = QwenJudge()
+    let judge = QwenJudge(style: .shortWithProgram)
+    let log = Logger(subsystem: "com.mutesight.mac", category: "camera")
     private var source: FrameSource?
+    private var cameraSource: MacCameraSource?
+    private var pipeline: ModelPipeline?
     private var task: Task<Void, Never>?
+    private var watchdog: Task<Void, Never>?
+    private var startedAt = Date()
 
     init() {
         refreshCameras()
         updateAccessText()
         Task { await loadModel() }
+        // For testing and measuring: `open MuteSight.app --args -autoplay /path/to/clip.mov` plays a recording at launch.
+        if let path = UserDefaults.standard.string(forKey: "autoplay") {
+            Task { @MainActor in self.startVideo(url: URL(fileURLWithPath: path)) }
+        }
+    }
+
+    func loadModel() async {
+        modelState = QwenJudge.isDownloaded() ? .loading : .downloading(0)
+        do {
+            try await judge.load { fraction in
+                Task { @MainActor in
+                    if case .downloading = self.modelState { self.modelState = .downloading(fraction) }
+                    if fraction >= 1 { self.modelState = .loading }
+                }
+            }
+            modelState = .ready
+            pipeline?.judge = judge
+        } catch {
+            modelState = .failed(error.localizedDescription)
+        }
     }
 
     func updateAccessText() {
@@ -89,21 +114,6 @@ final class MacController: ObservableObject {
             }
         }
         cameraAccess = "Camera: \(text(AVCaptureDevice.authorizationStatus(for: .video))) · Microphone: \(text(AVCaptureDevice.authorizationStatus(for: .audio)))"
-    }
-
-    func loadModel() async {
-        modelState = QwenJudge.isDownloaded() ? .loading : .downloading(0)
-        do {
-            try await judge.load { fraction in
-                Task { @MainActor in
-                    if case .downloading = self.modelState { self.modelState = .downloading(fraction) }
-                    if fraction >= 1 { self.modelState = .loading }
-                }
-            }
-            modelState = .ready
-        } catch {
-            modelState = .failed(error.localizedDescription)
-        }
     }
 
     /// Forget the TV outline and look for it again.
@@ -121,7 +131,6 @@ final class MacController: ObservableObject {
         stop()
         errorMessage = nil
         let status = AVCaptureDevice.authorizationStatus(for: .video)
-        log.info("Watch TV pressed; camera authorization \(status.rawValue)")
         if status == .denied || status == .restricted {
             errorMessage = "Camera access is off for MuteSight. Turn it on in System Settings > Privacy & Security > Camera, then press Watch TV again."
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")!)
@@ -131,14 +140,13 @@ final class MacController: ObservableObject {
         let granted = await AVCaptureDevice.requestAccess(for: .video)
         _ = await AVCaptureDevice.requestAccess(for: .audio)
         updateAccessText()
-        log.info("Camera access granted: \(granted)")
         guard granted else {
             errorMessage = "Camera access is off. Turn it on in System Settings > Privacy & Security > Camera."
             return
         }
         refreshCameras()
         let device = cameras.first { $0.uniqueID == selectedCameraID } ?? cameras.first
-        let camera = MacCameraSource(fps: 4)
+        let camera = MacCameraSource(fps: 2)
         do {
             try camera.configure(camera: device)
         } catch {
@@ -146,13 +154,11 @@ final class MacController: ObservableObject {
             errorMessage = error.localizedDescription
             return
         }
-        log.info("Watching with \(camera.cameraName, privacy: .public), mic \(camera.microphoneName, privacy: .public)")
         let mic = camera.microphoneName.isEmpty ? "" : " · mic: \(camera.microphoneName)"
         cameraSource = camera
         run(source: camera, name: camera.cameraName + mic)
         cameraStatus = "Starting \(camera.cameraName)…"
         watchdog = Task { [weak self] in
-            // Report whether frames really arrive, so a silent camera can't look like "looking for the TV".
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, let cam = self.cameraSource, self.running else { return }
@@ -160,9 +166,11 @@ final class MacController: ObservableObject {
                 if n == 0 {
                     self.cameraStatus = "No video from \(cam.cameraName) yet. If this lasts, pick another camera or reconnect it."
                 } else if self.screenStatus == .searching || self.screenStatus == nil {
-                    self.cameraStatus = "Camera is on (\(n) frames), but no TV in view: point the camera at the TV."
+                    self.cameraStatus = "Camera is on, but no TV in view yet: point the camera at the TV."
+                } else if self.screenStatus == .found {
+                    self.cameraStatus = "TV found, confirming… (the model starts once it's locked)"
                 } else {
-                    self.cameraStatus = "Camera is on (\(n) frames)."
+                    self.cameraStatus = ""
                 }
             }
         }
@@ -171,7 +179,7 @@ final class MacController: ObservableObject {
     func startVideo(url: URL) {
         stop()
         let scoped = url.startAccessingSecurityScopedResource()
-        run(source: VideoFileSource(url: url, fps: 4, realtime: true), name: url.lastPathComponent) {
+        run(source: VideoFileSource(url: url, fps: 2, realtime: true), name: url.lastPathComponent) {
             if scoped { url.stopAccessingSecurityScopedResource() }
         }
     }
@@ -193,34 +201,26 @@ final class MacController: ObservableObject {
         sourceName = name
         running = true
         errorMessage = nil
-        snapshot = nil
+        tracker = nil
         events = []
         verdict = nil
         judgeInput = nil
-        let library = FingerprintLibrary()
-        let libraryURL = Self.libraryURL
-        try? library.load(from: libraryURL)
-        var options = AnalysisPipeline.Options()
-        options.cameraPreviewWidth = 640
-        let pipeline = AnalysisPipeline(options: options, library: library)
-        self.pipeline = pipeline
         cameraPreview = nil
         screenQuad = nil
-        if useJudge, modelState == .ready { pipeline.judge = judge }
+        programIdentity = nil
+        startedAt = Date()
+        var options = ModelPipeline.Options()
+        options.cameraPreviewWidth = 640
+        let pipeline = ModelPipeline(options: options, judge: modelState == .ready ? judge : nil)
+        self.pipeline = pipeline
 
         task = Task.detached(priority: .userInitiated) { [weak self] in
-            var lastSave = Date()
             for await frame in source.frames() {
                 if Task.isCancelled { break }
                 let out = pipeline.process(frame)
-                if Date().timeIntervalSince(lastSave) > 60 {
-                    lastSave = Date()
-                    try? library.save(to: libraryURL)
-                }
-                let events = pipeline.engine.events
+                let events = pipeline.events
                 await MainActor.run { self?.apply(out, events: events) }
             }
-            try? library.save(to: libraryURL)
             await MainActor.run {
                 onEnd?()
                 if self?.source === source { self?.running = false }
@@ -228,25 +228,25 @@ final class MacController: ObservableObject {
         }
     }
 
-    private func apply(_ out: AnalysisPipeline.Output, events: [StatusEvent]) {
-        snapshot = out.snapshot
-        screen = out.screen
+    private func apply(_ out: ModelPipeline.Output, events: [StatusEvent]) {
+        tracker = out.tracker
+        programIdentity = out.programIdentity
         screenStatus = out.screenStatus
         cameraPreview = out.cameraPreview
         screenQuad = out.screenQuad
         if let input = out.judgeInput { judgeInput = input }
         verdict = out.latestVerdict
         judgeError = out.judgeError
+        sound = out.sound
+        soundLevelDB = out.soundLevelDB
+        reusedAnswers = out.reusedAnswers
+        let minutes = max(1.0 / 60, Date().timeIntervalSince(startedAt) / 60)
+        callsPerMinute = Double(out.modelCalls) / minutes
         self.events = events.suffix(30).reversed()
-        if let press = out.snapshot.muteEvent, out.snapshot.feedback != nil {
-            // Same idea as the iPhone chime: a short sound when a mute or unmute press is noticed.
+        if let press = out.muteEvent {
+            // A short sound when a mute or unmute press is noticed.
             NSSound(named: press.change == .muted ? "Bottle" : "Glass")?.play()
         }
-    }
-
-    nonisolated static var libraryURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("MuteSight/Fingerprints", isDirectory: true)
     }
 }
 
@@ -257,26 +257,23 @@ struct MacContentView: View {
     var body: some View {
         HStack(alignment: .top, spacing: 20) {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 12) {
-                    CameraOutlineView(image: controller.cameraPreview, quad: controller.screenQuad,
-                                      locked: controller.screenStatus == .locked)
-                        .overlay(alignment: .topLeading) {
-                            if controller.running { TVStatusBadge(status: controller.screenStatus).padding(8) }
-                        }
-                    MacScreenPreview(image: controller.screenQuad == nil ? nil : controller.screen, running: controller.running)
-                }
+                CameraOutlineView(image: controller.cameraPreview, quad: controller.screenQuad,
+                                  locked: controller.screenStatus == .locked)
+                    .overlay(alignment: .topLeading) {
+                        if controller.running { TVStatusBadge(status: controller.screenStatus).padding(8) }
+                    }
                 sourceButtons
                 ModelPanel()
             }
             .frame(maxWidth: .infinity)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    StatusDotsView(snapshot: controller.snapshot)
+                VStack(alignment: .leading, spacing: 14) {
+                    BreakStateView()
                     MacEventLog(events: controller.events)
                 }
             }
-            .frame(width: 380)
+            .frame(width: 360)
         }
         .padding(20)
         .background(Color.black)
@@ -301,21 +298,16 @@ struct MacContentView: View {
                     }
                 }
                 .fixedSize()
-                if controller.running {
-                    Button { controller.findTVAgain() } label: { Label("Find TV again", systemImage: "viewfinder") }
-                        .help("Forget the TV outline and look for it again")
-                }
                 Button { controller.refreshCameras() } label: { Image(systemName: "arrow.clockwise") }
                     .help("Look for cameras again (your iPhone appears when it's locked, still, and in landscape)")
 
                 Button { pickingVideo = true } label: { Label("Play a recording", systemImage: "film") }
 
                 if controller.running {
+                    Button { controller.findTVAgain() } label: { Label("Find TV again", systemImage: "viewfinder") }
+                        .help("Forget the TV outline and look for it again")
                     Button(role: .destructive) { controller.stop() } label: { Label("Stop", systemImage: "stop.fill") }
                 }
-                Spacer()
-                Toggle("Use model", isOn: $controller.useJudge)
-                    .help("Ask Qwen2.5-VL-3B about the TV every 2 s (applies when you start watching)")
             }
             Text(controller.running ? "Watching: \(controller.sourceName)" : "Not watching. The iPhone on a stand shows up as a Continuity Camera.")
                 .font(.footnote)
@@ -327,6 +319,54 @@ struct MacContentView: View {
             if let error = controller.errorMessage {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
+        }
+    }
+}
+
+/// The decision: program or ad break, with how long the break has run, why, and what's being watched.
+struct BreakStateView: View {
+    @EnvironmentObject var controller: MacController
+
+    var body: some View {
+        let t = controller.tracker
+        let phase = t?.phase ?? .unsure
+        let (title, color): (String, Color) = {
+            switch phase {
+            case .program: return ("PROGRAM", .green)
+            case .adBreak:
+                let s = Int(t?.breakElapsed ?? 0)
+                return (String(format: "AD BREAK  %d:%02d", s / 60, s % 60), .red)
+            case .unsure: return (controller.running ? "Not sure yet" : "Not watching", .gray)
+            }
+        }()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Circle().fill(color).frame(width: 14, height: 14)
+                Text(title).font(.title2.weight(.bold)).foregroundStyle(color)
+                Spacer()
+                if let t { Text(String(format: "%.0f%%", t.confidence * 100)).font(.callout.monospacedDigit()).foregroundStyle(.secondary) }
+            }
+            if let reason = t?.reason {
+                Text(reason).font(.callout).foregroundStyle(.secondary).lineLimit(4)
+            }
+            Divider()
+            LabeledContent("Watching") {
+                Text(controller.programIdentity ?? "Learning…").foregroundStyle(.secondary)
+            }
+            LabeledContent("TV sound") {
+                Text(soundText).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06)))
+    }
+
+    private var soundText: String {
+        let level = controller.soundLevelDB.map { String(format: " (%.0f dB)", $0) } ?? ""
+        switch controller.sound {
+        case .on: return "On" + level
+        case .off: return "Off / muted" + level
+        case .unknown: return "Unknown" + level
         }
     }
 }
@@ -344,6 +384,12 @@ struct ModelPanel: View {
                 }
                 if case .failed = controller.modelState {
                     Button("Retry") { Task { await controller.loadModel() } }
+                }
+                Spacer()
+                if controller.running {
+                    Text(String(format: "%.0f calls/min · %d reused", controller.callsPerMinute, controller.reusedAnswers))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
             }
             HStack(alignment: .top, spacing: 12) {
@@ -367,7 +413,7 @@ struct ModelPanel: View {
                             .foregroundStyle(v.label == .program ? .green : .red)
                         Text(v.clues).font(.callout).foregroundStyle(.secondary).lineLimit(5)
                     } else {
-                        Text(controller.useJudge ? "No answer yet" : "Model off").foregroundStyle(.secondary)
+                        Text("No answer yet (the model starts once the TV is locked)").foregroundStyle(.secondary)
                     }
                     if let e = controller.judgeError {
                         Text(e).font(.caption).foregroundStyle(.orange).lineLimit(2)
@@ -377,31 +423,6 @@ struct ModelPanel: View {
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.05)))
-    }
-}
-
-struct MacScreenPreview: View {
-    let image: CGImage?
-    let running: Bool
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06))
-            if let image {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-            } else {
-                VStack(spacing: 6) {
-                    Image(systemName: "tv").font(.largeTitle)
-                    Text(running ? "Waiting for the first camera picture…" : "Watch the TV through your iPhone, or play a recording")
-                        .font(.footnote)
-                }
-                .foregroundStyle(.secondary)
-            }
-        }
-        .aspectRatio(16 / 9, contentMode: .fit)
     }
 }
 
@@ -416,6 +437,7 @@ struct MacEventLog: View {
                     Text(String(format: "%6.1fs  ", e.time) + e.message)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
+                        .lineLimit(3)
                 }
             }
         }
@@ -453,7 +475,7 @@ struct CameraOutlineView: View {
             } else {
                 VStack(spacing: 6) {
                     Image(systemName: "camera").font(.largeTitle)
-                    Text("Camera view").font(.footnote)
+                    Text("Watch the TV through your iPhone, or play a recording").font(.footnote)
                 }
                 .foregroundStyle(.secondary)
             }

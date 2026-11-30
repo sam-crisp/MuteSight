@@ -18,6 +18,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/ml-explore/mlx-swift-lm", exact: "3.33.0"),
+        .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.33.0"),
         .package(url: "https://github.com/huggingface/swift-huggingface", exact: "1.0.1"),
         .package(url: "https://github.com/huggingface/swift-transformers", exact: "1.4.0"),
     ],
@@ -29,6 +30,7 @@ let package = Package(
             dependencies: [
                 "MuteSightCore",
                 "MuteSightVision",
+                .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXVLM", package: "mlx-swift-lm"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),

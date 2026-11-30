@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreImage
 import Foundation
 import HuggingFace
+import MLX
 import MLXLMCommon
 import MLXVLM
 import MuteSightCore
@@ -17,10 +18,47 @@ import Tokenizers
 /// License note: Qwen2.5-VL-3B is under the Qwen research license (no commercial use).
 public actor QwenJudge: ScreenJudge {
     public static let modelID = "mlx-community/Qwen2.5-VL-3B-Instruct-4bit"
-    public static let prompt =
+    /// The bench's best prompt (answer word first, then a reason).
+    public static let shortPrompt =
         "These frames are consecutive moments from a TV, filmed by a phone. Is the TV showing the PROGRAM "
         + "(the show or live game), an AD (commercial), or a PROMO (trailer / network promo)? Answer with exactly one "
         + "word first: PROGRAM, AD or PROMO. Then give a short reason."
+
+    /// Answer word first, then one line of JSON with what the model saw.
+    public static func prompt(programIdentity: String?) -> String {
+        var p = "These frames are consecutive moments from a TV, filmed by a phone. Is the TV showing the PROGRAM "
+            + "(the show or live game), an AD (commercial), or a PROMO (trailer / network promo)? "
+        if let id = programIdentity, !id.isEmpty {
+            p += "The program being watched is \(id). Commercials sometimes imitate it (for example insurance ads "
+                + "with athletes or sports scenes). If the frame lacks \(id)'s scorebug, teams or network bug, lean AD. "
+        }
+        p += "Answer with exactly one word first: PROGRAM, AD or PROMO. Then one line of JSON: "
+            + #"{"label":"program|ad|promo","confidence":0-100,"scorebug":"y|n","network_bug":"y|n","brand_logo":"y|n","#
+            + #""small_print_or_url_or_phone":"y|n","program_hint":"sport, teams, show or network if visible","#
+            + #""clues":"at most 12 words"}"#
+        return p
+    }
+
+    /// The short prompt plus what's being watched, when known.
+    public static func shortPrompt(programIdentity: String?) -> String {
+        guard let id = programIdentity, !id.isEmpty else { return shortPrompt }
+        return "These frames are consecutive moments from a TV, filmed by a phone. The program being watched is \(id). "
+            + "Commercials sometimes imitate it (for example insurance ads with athletes or sports scenes); if the frame "
+            + "lacks its scorebug, teams or network logo, lean AD. Is the TV showing the PROGRAM, an AD (commercial), "
+            + "or a PROMO (trailer / network promo)? Answer with exactly one word first: PROGRAM, AD or PROMO. "
+            + "Then give a short reason."
+    }
+
+    public static let describePrompt =
+        "This is a TV screen filmed by a phone. In at most 8 words, what program is on: the sport and teams, or the "
+        + "show's name, and the network if a logo is visible? Answer with just those words."
+
+    /// "short" (word first + reason; best on IMG_2662), "shortWithProgram" (adds what's being watched once known),
+    /// or "rich" (word first + JSON cues; the model copied the template and missed ads, so not the default).
+    public enum Style: Sendable { case short, shortWithProgram, rich }
+    public var style: Style = .short
+    /// Set by the caller once the program is known; added to the prompt.
+    public var programIdentity: String?
 
     public enum JudgeError: LocalizedError {
         case unparsable(String)
@@ -34,11 +72,19 @@ public actor QwenJudge: ScreenJudge {
     }
 
     /// Long side of the image the model sees.
-    public var longSide: CGFloat = 768
-    public var maxTokens = 40
+    public var longSide: CGFloat = 512
+    public var maxTokens = 90
     private var container: ModelContainer?
 
-    public init() {}
+    public init(style: Style = .short, longSide: CGFloat = 512) {
+        self.style = style
+        self.longSide = longSide
+        self.maxTokens = style == .rich ? 90 : 40
+        // Keep MLX's GPU buffer cache small: the model is ~2 GB; cached buffers beyond that only cost memory.
+        Memory.cacheLimit = 256 * 1024 * 1024
+    }
+
+    public func setProgramIdentity(_ identity: String?) { programIdentity = identity }
 
     /// True when the model's weights are already in the Hugging Face cache.
     public nonisolated static func isDownloaded() -> Bool {
@@ -73,12 +119,31 @@ public actor QwenJudge: ScreenJudge {
         let session = ChatSession(container,
                                   generateParameters: GenerateParameters(maxTokens: maxTokens, temperature: 0),
                                   processing: .init(resize: size))
-        let reply = try await session.respond(to: Self.prompt, image: .ciImage(CIImage(cgImage: image)))
+        let prompt: String
+        switch style {
+        case .rich: prompt = Self.prompt(programIdentity: programIdentity)
+        case .short: prompt = Self.shortPrompt
+        case .shortWithProgram: prompt = Self.shortPrompt(programIdentity: programIdentity)
+        }
+        let reply = try await session.respond(to: prompt, image: .ciImage(CIImage(cgImage: image)))
         let seconds = Date().timeIntervalSince(started)
-        guard let verdict = JudgeVerdict.parse(reply, time: time, seconds: seconds) else {
+        guard var verdict = JudgeVerdict.parse(reply, time: time, seconds: seconds) else {
             throw JudgeError.unparsable(reply)
         }
+        verdict.cues = verdict.cues.fillingIn(from: verdict.clues)
         return verdict
+    }
+
+    /// A few words on what's on (e.g. "college football, Clemson vs South Carolina, ESPN2").
+    public func describeProgram(_ image: CGImage) async throws -> String? {
+        try await load()
+        guard let container else { return nil }
+        let session = ChatSession(container, generateParameters: GenerateParameters(maxTokens: 24, temperature: 0),
+                                  processing: .init(resize: CGSize(width: image.width, height: image.height)))
+        let reply = try await session.respond(to: Self.describePrompt, image: .ciImage(CIImage(cgImage: image)))
+        let line = reply.split(separator: "\n").first.map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".\"*"))) ?? ""
+        return line.isEmpty ? nil : line
     }
 }
 
