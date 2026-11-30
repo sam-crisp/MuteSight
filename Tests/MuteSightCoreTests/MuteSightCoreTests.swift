@@ -448,3 +448,83 @@ final class BreakTimerTests: XCTestCase {
         XCTAssertFalse(timer.clockFrozen(at: 26))
     }
 }
+
+final class JudgeTests: XCTestCase {
+    func testParsesWordFirstAndJSONReplies() {
+        let a = JudgeVerdict.parse("AD\n\nReason: The text 'Allstate' is typical of an advertisement.", time: 3)
+        XCTAssertEqual(a?.label, .ad)
+        XCTAssertEqual(a?.clues, "The text 'Allstate' is typical of an advertisement")
+        XCTAssertEqual(JudgeVerdict.parse("PROGRAM\n\nA live football game.", time: 0)?.label, .program)
+        XCTAssertEqual(JudgeVerdict.parse("**PROMO** - a trailer", time: 0)?.label, .promo)
+        let j = JudgeVerdict.parse(#"```json {"label": "ad", "confidence": 90, "clues": ["A commercial"]}"#, time: 0)
+        XCTAssertEqual(j?.label, .ad)
+        XCTAssertEqual(j?.confidence ?? 0, 0.9, accuracy: 1e-9)
+        XCTAssertEqual(j?.clues, "A commercial")
+        XCTAssertNil(JudgeVerdict.parse("The image shows a football game.", time: 0), "no answer word first")
+    }
+
+    /// Show with logo and score bar up for 10 s.
+    private func showEngine() -> StatusEngine {
+        let engine = StatusEngine()
+        for i in 0..<40 { _ = engine.ingest(FrameSignals(time: Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9)) }
+        return engine
+    }
+
+    private func verdict(_ label: JudgeVerdict.Label, _ conf: Double, at t: Double) -> JudgeVerdict {
+        JudgeVerdict(label: label, confidence: conf, clues: "Allstate logo", time: t)
+    }
+
+    func testTwoConfidentAdVerdictsDecide() {
+        let engine = showEngine()
+        // The logo is misread as present during the ad (as on Sam's clip), so only the model can tell.
+        var snap = engine.ingest(FrameSignals(time: 10, logoScore: 0.8, scoreBarScore: 0.5, judge: verdict(.ad, 0.8, at: 10)))
+        XCTAssertNotEqual(snap.phase, .ad, "one verdict is not enough")
+        snap = engine.ingest(FrameSignals(time: 12, logoScore: 0.8, scoreBarScore: 0.5, judge: verdict(.ad, 0.8, at: 12)))
+        XCTAssertEqual(snap.phase, .ad)
+        XCTAssertEqual(snap.dot(.ad).level, .on)
+        XCTAssertEqual(snap.reason, "Model: Allstate logo")
+        XCTAssertEqual(snap.frameLabel?.firm, false, "the model never teaches the library firmly")
+    }
+
+    func testLowConfidenceOrProgramDoesNotDecide() {
+        let engine = showEngine()
+        var snap: StatusSnapshot!
+        for (i, v) in [verdict(.ad, 0.5, at: 10), verdict(.ad, 0.6, at: 12), verdict(.program, 0.9, at: 14)].enumerated() {
+            snap = engine.ingest(FrameSignals(time: 10 + Double(i) * 2, logoScore: 0.95, scoreBarScore: 0.9, judge: v))
+        }
+        XCTAssertEqual(snap.phase, .content)
+        XCTAssertNotEqual(snap.dot(.ad).level, .on)
+    }
+
+    func testMarkersStillWin() {
+        let engine = showEngine()
+        let badge = TextItem(text: "Ad 0:30", box: NormRect(x: 0.88, y: 0.05, width: 0.06, height: 0.03))
+        var snap = engine.ingest(FrameSignals(time: 10, text: [badge], judge: verdict(.program, 0.9, at: 10)))
+        snap = engine.ingest(FrameSignals(time: 12, text: [badge], judge: verdict(.program, 0.9, at: 12)))
+        XCTAssertEqual(snap.phase, .ad, "the ad counter beats a program verdict")
+        XCTAssertTrue(snap.reason.hasPrefix("Ad counter"))
+    }
+
+    func testRecentUnmuteOverridesTheModel() {
+        let engine = StatusEngine()
+        for i in 0..<40 {
+            _ = engine.ingest(FrameSignals(time: Double(i) * 0.25, logoScore: 0.95, scoreBarScore: 0.9, audioLevelDB: -66))
+        }
+        engine.noteMuteChange(MuteEvent(time: 10, change: .unmuted, source: "tv"))
+        var snap = engine.ingest(FrameSignals(time: 10, logoScore: 0.95, scoreBarScore: 0.9, audioLevelDB: -30))
+        for k in 1...3 {
+            let t = 10 + Double(k) * 2
+            snap = engine.ingest(FrameSignals(time: t, logoScore: 0.95, scoreBarScore: 0.9, audioLevelDB: -30, judge: verdict(.ad, 0.9, at: t)))
+        }
+        XCTAssertNotEqual(snap.phase, .ad, "Sam unmuted: the model can't call it an ad")
+    }
+
+    func testVerdictExpires() {
+        let engine = showEngine()
+        _ = engine.ingest(FrameSignals(time: 10, logoScore: 0.8, scoreBarScore: 0.5, judge: verdict(.ad, 0.9, at: 10)))
+        var snap = engine.ingest(FrameSignals(time: 12, logoScore: 0.8, scoreBarScore: 0.5, judge: verdict(.ad, 0.9, at: 12)))
+        XCTAssertNotNil(snap.judge)
+        snap = engine.ingest(FrameSignals(time: 30, logoScore: 0.95, scoreBarScore: 0.9))
+        XCTAssertNil(snap.judge, "a verdict counts for a few seconds only")
+    }
+}

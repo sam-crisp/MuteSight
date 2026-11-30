@@ -1,0 +1,53 @@
+{"t": 2, "frames": 4, "mode": "multi", "seconds": 7.8, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 4, "frames": 4, "mode": "multi", "seconds": 7.744, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 6, "frames": 4, "mode": "multi", "seconds": 7.719, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 8, "frames": 4, "mode": "multi", "seconds": 7.718, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 10, "frames": 4, "mode": "multi", "seconds": 8.095, "label": "promo", "confidence": null, "clues": null, "raw": "label: program | ad | promo, confidence: 0-100, clues: short reason", "error": null, "peak_gb": 6.66}
+{"t": 12, "frames": 4, "mode": "multi", "seconds": 7.723, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 14, "frames": 4, "mode": "multi", "seconds": 8.081, "label": "promo", "confidence": null, "clues": null, "raw": "label: program | ad | promo, confidence: 0.95, clues: short reason", "error": null, "peak_gb": 6.66}
+{"t": 16, "frames": 4, "mode": "multi", "seconds": 7.724, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 18, "frames": 4, "mode": "multi", "seconds": 7.728, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 20, "frames": 4, "mode": "multi", "seconds": 7.72, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 22, "frames": 4, "mode": "multi", "seconds": 7.726, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 24, "frames": 4, "mode": "multi", "seconds": 7.728, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 26, "frames": 4, "mode": "multi", "seconds": 7.726, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 28, "frames": 4, "mode": "multi", "seconds": 7.727, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 30, "frames": 4, "mode": "multi", "seconds": 7.721, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 32, "frames": 4, "mode": "multi", "seconds": 7.729, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 34, "frames": 4, "mode": "multi", "seconds": 7.725, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 36, "frames": 4, "mode": "multi", "seconds": 7.726, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 38, "frames": 4, "mode": "multi", "seconds": 7.727, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 40, "frames": 4, "mode": "multi", "seconds": 7.722, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 42, "frames": 4, "mode": "multi", "seconds": 7.711, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 44, "frames": 4, "mode": "multi", "seconds": 7.905, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 46, "frames": 4, "mode": "multi", "seconds": 7.744, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 48, "frames": 4, "mode": "multi", "seconds": 7.887, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 50, "frames": 4, "mode": "multi", "seconds": 7.73, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 52, "frames": 4, "mode": "multi", "seconds": 7.73, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 54, "frames": 4, "mode": "multi", "seconds": 7.725, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 56, "frames": 4, "mode": "multi", "seconds": 7.724, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 58, "frames": 4, "mode": "multi", "seconds": 7.74, "label": "program", "confidence": null, "clues": null, "raw": "program.", "error": null, "peak_gb": 6.66}
+{"t": 60, "frames": 4, "mode": "multi", "seconds": 7.723, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 62, "frames": 4, "mode": "multi", "seconds": 7.722, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 64, "frames": 4, "mode": "multi", "seconds": 7.74, "label": "program", "confidence": null, "clues": null, "raw": "program.", "error": null, "peak_gb": 6.66}
+{"t": 66, "frames": 4, "mode": "multi", "seconds": 7.74, "label": "program", "confidence": null, "clues": null, "raw": "program.", "error": null, "peak_gb": 6.66}
+{"t": 68, "frames": 4, "mode": "multi", "seconds": 7.721, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 70, "frames": 4, "mode": "multi", "seconds": 7.739, "label": "program", "confidence": null, "clues": null, "raw": "program.", "error": null, "peak_gb": 6.66}
+{"t": 72, "frames": 4, "mode": "multi", "seconds": 7.733, "label": "program", "confidence": null, "clues": null, "raw": "program.", "error": null, "peak_gb": 6.66}
+{"t": 74, "frames": 4, "mode": "multi", "seconds": 8.029, "label": "program", "confidence": null, "clues": null, "raw": "label: program, confidence: 0.8, clues: \"sports game\"", "error": null, "peak_gb": 6.66}
+{"t": 76, "frames": 4, "mode": "multi", "seconds": 7.719, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 78, "frames": 4, "mode": "multi", "seconds": 7.725, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 80, "frames": 4, "mode": "multi", "seconds": 7.724, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 82, "frames": 4, "mode": "multi", "seconds": 8.245, "label": "promo", "confidence": null, "clues": null, "raw": "label: program | ad | promo, confidence: 0.85, clues: \"a man in a blue shirt is bending over\"", "error": null, "peak_gb": 6.66}
+{"t": 84, "frames": 4, "mode": "multi", "seconds": 7.722, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 86, "frames": 4, "mode": "multi", "seconds": 7.725, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 88, "frames": 4, "mode": "multi", "seconds": 8.103, "label": "program", "confidence": null, "clues": null, "raw": "label: program, confidence: 0.8, clues: \"the tv is showing a live event\"", "error": null, "peak_gb": 6.66}
+{"t": 90, "frames": 4, "mode": "multi", "seconds": 7.723, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 92, "frames": 4, "mode": "multi", "seconds": 8.157, "label": "program", "confidence": null, "clues": null, "raw": "label: program, confidence: 0.85, clues: \"a man is talking to a group of people\"", "error": null, "peak_gb": 6.66}
+{"t": 94, "frames": 4, "mode": "multi", "seconds": 7.721, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 96, "frames": 4, "mode": "multi", "seconds": 8.12, "label": "program", "confidence": 0.9, "clues": "show on tv", "raw": "{\"label\": \"program\", \"confidence\": 0.9, \"clues\": \"show on tv\"}", "error": null, "peak_gb": 6.66}
+{"t": 98, "frames": 4, "mode": "multi", "seconds": 7.724, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 100, "frames": 4, "mode": "multi", "seconds": 7.725, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 102, "frames": 4, "mode": "multi", "seconds": 7.725, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}
+{"t": 104, "frames": 4, "mode": "multi", "seconds": 7.743, "label": "program", "confidence": null, "clues": null, "raw": "program.", "error": null, "peak_gb": 6.66}
+{"t": 106, "frames": 4, "mode": "multi", "seconds": 7.72, "label": "program", "confidence": null, "clues": null, "raw": "program", "error": null, "peak_gb": 6.66}

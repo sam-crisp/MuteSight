@@ -60,6 +60,12 @@ public final class AnalysisPipeline {
         public var screenSize = CGSize(width: 1920, height: 1080)
         /// Size of the grayscale image used by the logo and score bar detectors.
         public var overlaySize = (width: 192, height: 108)
+        /// Ask the judge (vision-language model) about the straightened screen this often (seconds).
+        public var judgeInterval = 2.0
+        /// Size of the image the judge sees: the straightened screen, 768 px on the long side.
+        public var judgeSize = CGSize(width: 768, height: 432)
+        /// Also return a small picture of the whole camera frame (for drawing the TV outline on a live view).
+        public var cameraPreviewWidth: CGFloat? = nil
         public init() {}
     }
 
@@ -77,6 +83,17 @@ public final class AnalysisPipeline {
         public var nearestAd: Double?
         public var nearestContent: Double?
         public var processingSeconds: Double
+        /// The image sent to the judge this frame (exactly what the model sees), if one was sent.
+        public var judgeInput: CGImage?
+        /// The judge's latest answer and its latest failure, for the UI.
+        public var latestVerdict: JudgeVerdict?
+        public var judgeError: String?
+        /// Whether the screen locator has locked onto the TV.
+        public var screenStatus: ScreenLocator.Status
+        /// The TV outline in the camera frame (Core Image / Vision normalized coordinates), and a small picture of the
+        /// whole camera frame when `Options.cameraPreviewWidth` is set.
+        public var screenQuad: ScreenQuad?
+        public var cameraPreview: CGImage?
     }
 
     public var options: Options
@@ -96,6 +113,10 @@ public final class AnalysisPipeline {
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var lastOCR = -Double.infinity
     private var lastPhase: StatusSnapshot.Phase = .unsure
+    /// Optional vision-language model. In `process` it runs in the background (at most one call in flight) and its
+    /// latest verdict is used when it arrives; `processAwaitingJudge` waits for it, so replays are deterministic.
+    public var judge: ScreenJudge?
+    private let judgeState = JudgeState()
 
     public init(options: Options = Options(), engine: StatusEngine = StatusEngine(), locator: ScreenLocator = ScreenLocator(),
                 library: FingerprintLibrary = FingerprintLibrary()) {
@@ -106,11 +127,74 @@ public final class AnalysisPipeline {
         self.markerScanner = MarkerScanner()
     }
 
+    /// Analyzes one frame. A judge, if set, runs in the background; its verdict joins a later frame.
     public func process(_ frame: AnalysisFrame) -> Output {
         let started = Date()
+        let prep = prepare(frame)
+        var judgeInput: CGImage?
+        if let judge, let input = judgeImage(prep, at: frame.time), judgeState.tryStart(at: frame.time, interval: options.judgeInterval) {
+            judgeInput = input
+            let state = judgeState
+            let time = frame.time
+            Task.detached(priority: .utility) {
+                do { state.finish(verdict: try await judge.judge(input, at: time), error: nil) }
+                catch { state.finish(verdict: nil, error: error.localizedDescription) }
+            }
+        }
+        return finish(frame, prep, judgeVerdict: judgeState.takeNew(), judgeInput: judgeInput, started: started)
+    }
+
+    /// Like `process`, but when the judge is due it waits for the verdict and uses it on this same frame.
+    public func processAwaitingJudge(_ frame: AnalysisFrame) async -> Output {
+        let started = Date()
+        let prep = prepare(frame)
+        var verdict: JudgeVerdict?
+        var judgeInput: CGImage?
+        if let judge, let input = judgeImage(prep, at: frame.time), judgeState.tryStart(at: frame.time, interval: options.judgeInterval) {
+            judgeInput = input
+            do { judgeState.finish(verdict: try await judge.judge(input, at: frame.time), error: nil) }
+            catch { judgeState.finish(verdict: nil, error: error.localizedDescription) }
+            verdict = judgeState.takeNew()
+        }
+        return finish(frame, prep, judgeVerdict: verdict, judgeInput: judgeInput, started: started)
+    }
+
+    private func cameraPreview(_ image: CIImage) -> CGImage? {
+        guard let width = options.cameraPreviewWidth else { return nil }
+        let e = image.extent
+        guard e.width > 0 else { return nil }
+        let scale = width / e.width
+        let scaled = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return context.createCGImage(scaled, from: CGRect(x: 0, y: 0, width: width, height: (e.height * scale).rounded()))
+    }
+
+    private struct Prepared {
+        var quad: ScreenQuad?
+        var screen: CIImage
+        var cgScreen: CGImage?
+    }
+
+    private func prepare(_ frame: AnalysisFrame) -> Prepared {
         let quad = locator.locate(frame.image, at: frame.time)
         let screen = locator.rectify(frame.image, quad: quad, size: options.screenSize)
-        let cgScreen = context.createCGImage(screen, from: CGRect(origin: .zero, size: options.screenSize))
+        return Prepared(quad: quad, screen: screen,
+                        cgScreen: context.createCGImage(screen, from: CGRect(origin: .zero, size: options.screenSize)))
+    }
+
+    /// The straightened screen at the judge's size, when a TV has been found (never the whole camera frame).
+    private func judgeImage(_ prep: Prepared, at time: Double) -> CGImage? {
+        guard prep.quad != nil else { return nil }
+        let size = options.judgeSize
+        let scaled = prep.screen.transformed(by: CGAffineTransform(scaleX: size.width / options.screenSize.width,
+                                                                   y: size.height / options.screenSize.height))
+        return context.createCGImage(scaled, from: CGRect(origin: .zero, size: size))
+    }
+
+    private func finish(_ frame: AnalysisFrame, _ prep: Prepared, judgeVerdict: JudgeVerdict?, judgeInput: CGImage?,
+                        started: Date) -> Output {
+        let quad = prep.quad
+        let cgScreen = prep.cgScreen
 
         var logo = OverlayDetector.Result(scores: [:], maskFractions: [:])
         var bar = OverlayDetector.Result(scores: [:], maskFractions: [:])
@@ -156,13 +240,15 @@ public final class AnalysisPipeline {
 
         let signals = FrameSignals(time: frame.time, text: text, markerText: markerText, logoScore: logo.best,
                                    scoreBarScore: bar.best, audioLevelDB: frame.audioLevelDB,
-                                   fingerprint: match, fingerprintChecked: print != nil)
+                                   fingerprint: match, fingerprintChecked: print != nil, judge: judgeVerdict)
         let snapshot = engine.ingest(signals)
         learn(from: snapshot, print: print, at: frame.time)
         lastPhase = snapshot.phase
         return Output(snapshot: snapshot, signals: signals, screen: cgScreen, screenFound: quad != nil,
                       logo: logo, scoreBar: bar, scannedZones: zones, nearestAd: nearestAd, nearestContent: nearestContent,
-                      processingSeconds: Date().timeIntervalSince(started))
+                      processingSeconds: Date().timeIntervalSince(started), judgeInput: judgeInput,
+                      latestVerdict: judgeState.latest, judgeError: judgeState.lastError, screenStatus: locator.status,
+                      screenQuad: quad, cameraPreview: cameraPreview(frame.image))
     }
 
     /// Grows the fingerprint library from the engine's labels (ad counter, overlays gone, Sam's presses).
@@ -184,5 +270,36 @@ public final class AnalysisPipeline {
         guard t - (lastSaved[label.kind] ?? -Double.infinity) >= every else { return }
         lastSaved[label.kind] = t
         library.add(print, label: label, at: t)
+    }
+}
+
+/// Judge bookkeeping shared with the background task: one call in flight, newest verdict delivered once.
+final class JudgeState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inFlight = false
+    private var lastStart = -Double.infinity
+    private var fresh: JudgeVerdict?
+    private(set) var latest: JudgeVerdict?
+    private(set) var lastError: String?
+
+    func tryStart(at t: Double, interval: Double) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !inFlight, t - lastStart >= interval else { return false }
+        inFlight = true
+        lastStart = t
+        return true
+    }
+
+    func finish(verdict: JudgeVerdict?, error: String?) {
+        lock.lock(); defer { lock.unlock() }
+        inFlight = false
+        if let verdict { fresh = verdict; latest = verdict; lastError = nil }
+        if let error { lastError = error }
+    }
+
+    func takeNew() -> JudgeVerdict? {
+        lock.lock(); defer { lock.unlock() }
+        defer { fresh = nil }
+        return fresh
     }
 }
