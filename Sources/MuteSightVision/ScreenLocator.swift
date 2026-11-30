@@ -166,7 +166,11 @@ public final class ScreenLocator {
     private func detect(_ image: CIImage, at time: Double) {
         let extent = image.extent
         var quads: [(ScreenQuad, Double)] = visionRectangles(image).map { (ScreenQuad($0), Double($0.confidence)) }
-        if let blob = maps.largestMovingBlob() { quads.append((blob, 0.5)) }
+        if let blob = maps.largestMovingBlob() {
+            quads.append((blob, 0.5))
+            // Look again for a precise outline inside the moving area (finds a strongly angled TV's real corners).
+            quads += visionRectangles(image, in: MotionMaps.boundingBox(blob)).map { (ScreenQuad($0), Double($0.confidence)) }
+        }
         if let current = quad { quads.append((current, 0.9)) }
 
         let candidates = quads.compactMap { q, conf -> Candidate? in
@@ -238,7 +242,7 @@ public final class ScreenLocator {
         changes += 1
     }
 
-    private func visionRectangles(_ image: CIImage) -> [VNRectangleObservation] {
+    private func visionRectangles(_ image: CIImage, in region: CGRect? = nil) -> [VNRectangleObservation] {
         let extent = image.extent
         let scale = min(1, 960 / max(extent.width, extent.height))
         let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -249,6 +253,13 @@ public final class ScreenLocator {
         request.minimumConfidence = 0.3
         request.quadratureTolerance = 25
         request.maximumObservations = 12
+        if let region {
+            // Top-left origin → Vision's bottom-left origin, grown 10% so the TV's edges are inside.
+            let r = region.insetBy(dx: -region.width * 0.1, dy: -region.height * 0.1)
+                .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            request.regionOfInterest = CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
+            request.minimumSize = 0.5
+        }
         try? VNImageRequestHandler(ciImage: small, options: [:]).perform([request])
         return request.results ?? []
     }
@@ -409,7 +420,7 @@ final class MotionMaps {
         guard let peak = motion.max(), peak > 0 else { return nil }
         let threshold = max(Float(noiseFloor) * 3, peak * 0.25)
         var label = [Int](repeating: 0, count: motion.count)
-        var best: (count: Int, minX: Int, minY: Int, maxX: Int, maxY: Int)?
+        var best: (count: Int, minX: Int, minY: Int, maxX: Int, maxY: Int, label: Int)?
         var next = 1
         for start in 0..<motion.count where motion[start] >= threshold && label[start] == 0 {
             var stack = [start]
@@ -426,11 +437,33 @@ final class MotionMaps {
                 }
             }
             next += 1
-            if count > (best?.count ?? 0) { best = (count, minX, minY, maxX, maxY) }
+            if count > (best?.count ?? 0) { best = (count, minX, minY, maxX, maxY, next - 1) }
         }
         guard let b = best, b.count >= width * height / 100 else { return nil }
-        let rect = CGRect(x: CGFloat(b.minX) / CGFloat(width), y: CGFloat(b.minY) / CGFloat(height),
-                          width: CGFloat(b.maxX - b.minX + 1) / CGFloat(width), height: CGFloat(b.maxY - b.minY + 1) / CGFloat(height))
-        return ScreenQuad(topLeftOriginRect: rect)
+        // Fit a 4-corner polygon, not a box: the blob's extreme points along the two diagonals are its corners,
+        // so a TV seen at an angle still comes out as its real (skewed) outline.
+        var tl = (v: Int.max, x: 0, y: 0), br = (v: Int.min, x: 0, y: 0)
+        var tr = (v: Int.min, x: 0, y: 0), bl = (v: Int.max, x: 0, y: 0)
+        for y in b.minY...b.maxY {
+            for x in b.minX...b.maxX where label[y * width + x] == b.label {
+                if x + y < tl.v { tl = (x + y, x, y) }
+                if x + y > br.v { br = (x + y, x, y) }
+                if x - y > tr.v { tr = (x - y, x, y) }
+                if x - y < bl.v { bl = (x - y, x, y) }
+            }
+        }
+        // Pixel corners → normalized, bottom-left origin, pushed half a pixel outward.
+        func n(_ x: Int, _ y: Int, _ dx: CGFloat, _ dy: CGFloat) -> CGPoint {
+            CGPoint(x: (CGFloat(x) + 0.5 + dx) / CGFloat(width), y: 1 - (CGFloat(y) + 0.5 + dy) / CGFloat(height))
+        }
+        return ScreenQuad(topLeft: n(tl.x, tl.y, -0.5, -0.5), topRight: n(tr.x, tr.y, 0.5, -0.5),
+                          bottomLeft: n(bl.x, bl.y, -0.5, 0.5), bottomRight: n(br.x, br.y, 0.5, 0.5))
+    }
+
+    /// The bounding box of a quad, top-left origin, normalized.
+    static func boundingBox(_ q: ScreenQuad) -> CGRect {
+        let p = q.topLeftOriginPolygon
+        let xs = p.map(\.x), ys = p.map(\.y)
+        return CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
     }
 }
