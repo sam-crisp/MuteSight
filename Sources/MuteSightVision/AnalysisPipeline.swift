@@ -64,6 +64,8 @@ public final class AnalysisPipeline {
         public var judgeInterval = 2.0
         /// Size of the image the judge sees: the straightened screen, 768 px on the long side.
         public var judgeSize = CGSize(width: 768, height: 432)
+        /// Also return a small picture of the whole camera frame (for drawing the TV outline on a live view).
+        public var cameraPreviewWidth: CGFloat? = nil
         public init() {}
     }
 
@@ -88,6 +90,10 @@ public final class AnalysisPipeline {
         public var judgeError: String?
         /// Whether the screen locator has locked onto the TV.
         public var screenStatus: ScreenLocator.Status
+        /// The TV outline in the camera frame (Core Image / Vision normalized coordinates), and a small picture of the
+        /// whole camera frame when `Options.cameraPreviewWidth` is set.
+        public var screenQuad: ScreenQuad?
+        public var cameraPreview: CGImage?
     }
 
     public var options: Options
@@ -151,6 +157,16 @@ public final class AnalysisPipeline {
             verdict = judgeState.takeNew()
         }
         return finish(frame, prep, judgeVerdict: verdict, judgeInput: judgeInput, started: started)
+    }
+
+    private func cameraPreview(_ image: CIImage) -> CGImage? {
+        guard let width = options.cameraPreviewWidth else { return nil }
+        let e = image.extent
+        guard e.width > 0 else { return nil }
+        let scale = width / e.width
+        let scaled = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return context.createCGImage(scaled, from: CGRect(x: 0, y: 0, width: width, height: (e.height * scale).rounded()))
     }
 
     private struct Prepared {
@@ -231,7 +247,8 @@ public final class AnalysisPipeline {
         return Output(snapshot: snapshot, signals: signals, screen: cgScreen, screenFound: quad != nil,
                       logo: logo, scoreBar: bar, scannedZones: zones, nearestAd: nearestAd, nearestContent: nearestContent,
                       processingSeconds: Date().timeIntervalSince(started), judgeInput: judgeInput,
-                      latestVerdict: judgeState.latest, judgeError: judgeState.lastError, screenStatus: locator.status)
+                      latestVerdict: judgeState.latest, judgeError: judgeState.lastError, screenStatus: locator.status,
+                      screenQuad: quad, cameraPreview: cameraPreview(frame.image))
     }
 
     /// Grows the fingerprint library from the engine's labels (ad counter, overlays gone, Sam's presses).

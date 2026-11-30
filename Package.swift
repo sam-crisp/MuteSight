@@ -42,5 +42,6 @@ let package = Package(
             path: "Sources/MuteSightReplay"
         ),
         .testTarget(name: "MuteSightCoreTests", dependencies: ["MuteSightCore"], path: "Tests/MuteSightCoreTests"),
+        .testTarget(name: "MuteSightVisionTests", dependencies: ["MuteSightVision"], path: "Tests/MuteSightVisionTests"),
     ]
 )

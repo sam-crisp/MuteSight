@@ -51,6 +51,9 @@ final class MacController: ObservableObject {
     @Published var verdict: JudgeVerdict?
     @Published var judgeError: String?
     @Published var screenStatus: ScreenLocator.Status?
+    @Published var cameraPreview: CGImage?
+    @Published var screenQuad: ScreenQuad?
+    private var pipeline: AnalysisPipeline?
     @Published var events: [StatusEvent] = []
     @Published var running = false
     @Published var sourceName = ""
@@ -102,6 +105,9 @@ final class MacController: ObservableObject {
             modelState = .failed(error.localizedDescription)
         }
     }
+
+    /// Forget the TV outline and look for it again.
+    func findTVAgain() { pipeline?.locator.requestReset() }
 
     func refreshCameras() {
         cameras = MacCameraSource.availableCameras()
@@ -194,7 +200,12 @@ final class MacController: ObservableObject {
         let library = FingerprintLibrary()
         let libraryURL = Self.libraryURL
         try? library.load(from: libraryURL)
-        let pipeline = AnalysisPipeline(library: library)
+        var options = AnalysisPipeline.Options()
+        options.cameraPreviewWidth = 640
+        let pipeline = AnalysisPipeline(options: options, library: library)
+        self.pipeline = pipeline
+        cameraPreview = nil
+        screenQuad = nil
         if useJudge, modelState == .ready { pipeline.judge = judge }
 
         task = Task.detached(priority: .userInitiated) { [weak self] in
@@ -221,6 +232,8 @@ final class MacController: ObservableObject {
         snapshot = out.snapshot
         screen = out.screen
         screenStatus = out.screenStatus
+        cameraPreview = out.cameraPreview
+        screenQuad = out.screenQuad
         if let input = out.judgeInput { judgeInput = input }
         verdict = out.latestVerdict
         judgeError = out.judgeError
@@ -244,10 +257,14 @@ struct MacContentView: View {
     var body: some View {
         HStack(alignment: .top, spacing: 20) {
             VStack(alignment: .leading, spacing: 14) {
-                MacScreenPreview(image: controller.screen, running: controller.running)
-                    .overlay(alignment: .topLeading) {
-                        if controller.running { TVStatusBadge(status: controller.screenStatus).padding(8) }
-                    }
+                HStack(alignment: .top, spacing: 12) {
+                    CameraOutlineView(image: controller.cameraPreview, quad: controller.screenQuad,
+                                      locked: controller.screenStatus == .locked)
+                        .overlay(alignment: .topLeading) {
+                            if controller.running { TVStatusBadge(status: controller.screenStatus).padding(8) }
+                        }
+                    MacScreenPreview(image: controller.screenQuad == nil ? nil : controller.screen, running: controller.running)
+                }
                 sourceButtons
                 ModelPanel()
             }
@@ -284,6 +301,10 @@ struct MacContentView: View {
                     }
                 }
                 .fixedSize()
+                if controller.running {
+                    Button { controller.findTVAgain() } label: { Label("Find TV again", systemImage: "viewfinder") }
+                        .help("Forget the TV outline and look for it again")
+                }
                 Button { controller.refreshCameras() } label: { Image(systemName: "arrow.clockwise") }
                     .help("Look for cameras again (your iPhone appears when it's locked, still, and in landscape)")
 
@@ -398,5 +419,45 @@ struct MacEventLog: View {
                 }
             }
         }
+    }
+}
+
+/// The whole camera picture with the TV outline drawn on it (green when locked, yellow while still deciding).
+struct CameraOutlineView: View {
+    let image: CGImage?
+    let quad: ScreenQuad?
+    let locked: Bool
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06))
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .overlay {
+                        GeometryReader { geo in
+                            if let quad {
+                                Path { p in
+                                    let pts = quad.topLeftOriginPolygon.map {
+                                        CGPoint(x: $0.x * geo.size.width, y: $0.y * geo.size.height)
+                                    }
+                                    p.addLines(pts)
+                                    p.closeSubpath()
+                                }
+                                .stroke(locked ? Color.green : Color.yellow, lineWidth: 3)
+                            }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                VStack(spacing: 6) {
+                    Image(systemName: "camera").font(.largeTitle)
+                    Text("Camera view").font(.footnote)
+                }
+                .foregroundStyle(.secondary)
+            }
+        }
+        .aspectRatio(16 / 9, contentMode: .fit)
     }
 }
