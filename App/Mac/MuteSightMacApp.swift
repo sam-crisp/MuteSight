@@ -4,6 +4,7 @@ import CoreGraphics
 import MuteSightCore
 import MuteSightJudge
 import MuteSightVision
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -56,14 +57,31 @@ final class MacController: ObservableObject {
     @Published var errorMessage: String?
     @Published var cameras: [AVCaptureDevice] = []
     @Published var useJudge = true
+    @Published var selectedCameraID: String?
+    @Published var cameraAccess = ""
+    let log = Logger(subsystem: "com.mutesight.mac", category: "camera")
 
     let judge = QwenJudge()
     private var source: FrameSource?
     private var task: Task<Void, Never>?
 
     init() {
-        cameras = MacCameraSource.availableCameras()
+        refreshCameras()
+        updateAccessText()
         Task { await loadModel() }
+    }
+
+    func updateAccessText() {
+        func text(_ s: AVAuthorizationStatus) -> String {
+            switch s {
+            case .authorized: return "allowed"
+            case .denied: return "denied"
+            case .restricted: return "restricted"
+            case .notDetermined: return "not asked yet"
+            @unknown default: return "unknown"
+            }
+        }
+        cameraAccess = "Camera: \(text(AVCaptureDevice.authorizationStatus(for: .video))) · Microphone: \(text(AVCaptureDevice.authorizationStatus(for: .audio)))"
     }
 
     func loadModel() async {
@@ -81,22 +99,44 @@ final class MacController: ObservableObject {
         }
     }
 
-    func refreshCameras() { cameras = MacCameraSource.availableCameras() }
+    func refreshCameras() {
+        cameras = MacCameraSource.availableCameras()
+        if selectedCameraID == nil || !cameras.contains(where: { $0.uniqueID == selectedCameraID }) {
+            selectedCameraID = cameras.first?.uniqueID
+        }
+        log.info("Cameras: \(self.cameras.map(\.localizedName).joined(separator: ", "), privacy: .public)")
+    }
 
-    func startCamera(_ device: AVCaptureDevice? = nil) async {
+    func startCamera() async {
         stop()
-        guard await AVCaptureDevice.requestAccess(for: .video) else {
+        errorMessage = nil
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        log.info("Watch TV pressed; camera authorization \(status.rawValue)")
+        if status == .denied || status == .restricted {
+            errorMessage = "Camera access is off for MuteSight. Turn it on in System Settings > Privacy & Security > Camera, then press Watch TV again."
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")!)
+            updateAccessText()
+            return
+        }
+        let granted = await AVCaptureDevice.requestAccess(for: .video)
+        _ = await AVCaptureDevice.requestAccess(for: .audio)
+        updateAccessText()
+        log.info("Camera access granted: \(granted)")
+        guard granted else {
             errorMessage = "Camera access is off. Turn it on in System Settings > Privacy & Security > Camera."
             return
         }
-        _ = await AVCaptureDevice.requestAccess(for: .audio)
+        refreshCameras()
+        let device = cameras.first { $0.uniqueID == selectedCameraID } ?? cameras.first
         let camera = MacCameraSource(fps: 4)
         do {
             try camera.configure(camera: device)
         } catch {
+            log.error("Camera setup failed: \(error.localizedDescription, privacy: .public)")
             errorMessage = error.localizedDescription
             return
         }
+        log.info("Watching with \(camera.cameraName, privacy: .public), mic \(camera.microphoneName, privacy: .public)")
         let mic = camera.microphoneName.isEmpty ? "" : " · mic: \(camera.microphoneName)"
         run(source: camera, name: camera.cameraName + mic)
     }
@@ -206,18 +246,21 @@ struct MacContentView: View {
     private var sourceButtons: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Menu {
-                    ForEach(controller.cameras, id: \.uniqueID) { camera in
-                        Button(camera.localizedName) { Task { await controller.startCamera(camera) } }
-                    }
-                    Divider()
-                    Button("Refresh camera list") { controller.refreshCameras() }
+                Button {
+                    Task { await controller.startCamera() }
                 } label: {
                     Label("Watch TV", systemImage: "camera.viewfinder")
-                } primaryAction: {
-                    Task { await controller.startCamera() }
+                }
+                .buttonStyle(.borderedProminent)
+
+                Picker("Camera", selection: $controller.selectedCameraID) {
+                    ForEach(controller.cameras, id: \.uniqueID) { camera in
+                        Text(camera.localizedName).tag(Optional(camera.uniqueID))
+                    }
                 }
                 .fixedSize()
+                Button { controller.refreshCameras() } label: { Image(systemName: "arrow.clockwise") }
+                    .help("Look for cameras again (your iPhone appears when it's locked, still, and in landscape)")
 
                 Button { pickingVideo = true } label: { Label("Play a recording", systemImage: "film") }
 
@@ -231,6 +274,7 @@ struct MacContentView: View {
             Text(controller.running ? "Watching: \(controller.sourceName)" : "Not watching. The iPhone on a stand shows up as a Continuity Camera.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+            Text(controller.cameraAccess).font(.footnote).foregroundStyle(.secondary)
             if let error = controller.errorMessage {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
