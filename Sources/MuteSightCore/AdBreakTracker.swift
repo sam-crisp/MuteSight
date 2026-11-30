@@ -70,6 +70,7 @@ public struct AdBreakTracker: Sendable {
         /// Positive means "ad", negative "program".
         public var evidence: Double
         public var mode: ProgramCard.Mode = .live
+        public var modeReason = ""
         /// The ad counter last read, while it counts ("Ad 1 of 3 · 0:45").
         public var counterText: String?
     }
@@ -83,7 +84,17 @@ public struct AdBreakTracker: Sendable {
     public var card: ProgramCard? {
         didSet { if let t = card?.title { programIdentity = t } }
     }
-    public var mode: ProgramCard.Mode { card?.mode ?? .live }
+    /// Once the service's ad counter has been seen, the counter decides from then on (unless Sam chose Live):
+    /// no counter means program; only a counter starts a break; its countdown runs it.
+    public private(set) var counterGated = false
+    public var mode: ProgramCard.Mode { modeAndReason.mode }
+    public var modeAndReason: (mode: ProgramCard.Mode, reason: String) {
+        if let o = card?.modeOverride { return (o, "you chose it") }
+        if counterGated { return (.onDemand, "an ad counter was seen on this program") }
+        return card?.modeAndReason ?? (.live, "program not identified yet")
+    }
+    /// Forget the counter-gated mode (a different program started).
+    public mutating func resetCounterGate() { counterGated = false }
     /// The latest ad counter read ("Ad 1 of 3 · 0:45"), while it counts.
     public private(set) var counterText: String?
     private var counterSeenAt: Double?
@@ -116,6 +127,7 @@ public struct AdBreakTracker: Sendable {
         decay(to: time)
         counterSeenAt = time
         counterText = text
+        counterGated = true
         if let r = remainingSeconds { counterEndsAt = time + Double(r) }
         evidence = config.evidenceLimit
         if phase != .adBreak {
@@ -244,7 +256,8 @@ public struct AdBreakTracker: Sendable {
         case .unsure: conf = 0.3
         }
         return Output(phase: phase, confidence: conf, breakElapsed: breakStart.map { time - $0 },
-                      reason: lastReason, evidence: evidence, mode: mode, counterText: counterText)
+                      reason: lastReason, evidence: evidence, mode: modeAndReason.mode, modeReason: modeAndReason.reason,
+                      counterText: counterText)
     }
 
     private mutating func decay(to time: Double) {

@@ -59,17 +59,23 @@ public struct ProgramCard: Codable, Equatable, Sendable {
         return Self.streamingServices.contains { s.contains($0) }
     }
 
-    /// Live or on-demand: Sam's choice, else live sports and news are live, else what the model said, else
-    /// on-demand when it's on a streaming service, else live.
-    public var mode: Mode {
-        if let modeOverride { return modeOverride }
-        if kind == .liveSports || kind == .news { return .live }
-        if let live = modelSaysLive { return live ? .live : .onDemand }
-        return isStreamingService ? .onDemand : .live
+    /// Live or on-demand: Sam's choice; else live sports and news are live; else a streaming service means
+    /// on-demand (even when the model says "live": "Saturday Night Live" on Peacock is a recording with Peacock ads);
+    /// else what the model said; else live.
+    public var mode: Mode { modeAndReason.mode }
+
+    /// The mode and a few words on why, for the UI.
+    public var modeAndReason: (mode: Mode, reason: String) {
+        if let modeOverride { return (modeOverride, "you chose it") }
+        if kind == .liveSports { return (.live, "live sports") }
+        if kind == .news { return (.live, "news") }
+        if isStreamingService, let s = service { return (.onDemand, "\(s) is a streaming service") }
+        if let live = modelSaysLive { return (live ? .live : .onDemand, live ? "the model says it's live" : "the model says it's on-demand") }
+        return (.live, "no streaming service seen")
     }
 
-    /// The sentences added to every judge prompt.
-    public func promptContext(audio: [String] = []) -> String {
+    /// The sentences added to every judge prompt. `counterVisible`: whether the ad counter scan sees one right now.
+    public func promptContext(audio: [String] = [], counterVisible: Bool? = nil) -> String {
         var s = "The program being watched is \(title)"
         var details: [String] = [kind.rawValue]
         if let service, !service.isEmpty { details.append("on \(service)") }
@@ -87,6 +93,9 @@ public struct ProgramCard: Codable, Equatable, Sendable {
         }
         if mode == .onDemand || isStreamingService {
             s += " Streaming ads usually show an on-screen ad counter or 'Ad' label; without one, lean PROGRAM."
+        }
+        if let counterVisible {
+            s += counterVisible ? " An ad counter IS visible on screen right now." : " An ad counter is NOT visible on screen right now."
         }
         if !audio.isEmpty { s += " Audio: " + audio.joined(separator: ", ") + "." }
         return s

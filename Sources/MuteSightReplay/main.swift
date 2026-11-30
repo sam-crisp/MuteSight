@@ -235,8 +235,10 @@ func runModelOnly() async {
     print(String(format: "Judge seconds per call median %.2f, p95 %.2f; judge total %.0f s",
                  ms.isEmpty ? 0 : ms[ms.count / 2], ms.isEmpty ? 0 : ms[min(ms.count - 1, Int(Double(ms.count) * 0.95))],
                  modelSeconds.reduce(0, +)))
-    print(String(format: "Counter scan: %d scans, %.2f s total, %.0f ms each", st.counterScans, st.counterScanSeconds,
-                 st.counterScans > 0 ? st.counterScanSeconds / Double(st.counterScans) * 1000 : 0))
+    print(String(format: "Counter scan: %d corner scans, %.2f s total, %.0f ms each; %d full-screen scans, %.2f s total, %.0f ms each; %d counter reads",
+                 st.counterScans, st.counterScanSeconds, st.counterScans > 0 ? st.counterScanSeconds / Double(st.counterScans) * 1000 : 0,
+                 st.fullScans, st.fullScanSeconds, st.fullScans > 0 ? st.fullScanSeconds / Double(st.fullScans) * 1000 : 0,
+                 st.counterReads))
     print(String(format: "CPU time (this process, all threads): %.1f s for %.1f min of video = %.1f CPU-s per video minute",
                  cpu, minutes, cpu / minutes))
     let ps = processing.sorted()

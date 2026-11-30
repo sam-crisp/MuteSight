@@ -32,6 +32,14 @@ public final class ModelPipeline {
         public var reidentifyWhenUnsure = 20.0
         /// Read the screen's corners for an ad counter this often (seconds); 0 turns it off.
         public var counterScanInterval = 1.0
+        /// Also read the whole straightened screen this often (seconds), in case the badge sits outside the corner
+        /// zones or the corner scan misses it; 0 turns it off.
+        public var fullScanInterval = 3.0
+        /// When the ad counter decides (on-demand), don't ask the model program-vs-ad at all (saves the most work);
+        /// it's still asked to identify the program now and then.
+        public var pauseJudgeWhenCounterDecides = true
+        /// Also return the straightened screen every frame (for saving a TV-only video).
+        public var straightenedWidth: CGFloat? = nil
         /// Ask "same program or commercial?" with a reference frame before counting an AD (not for live sports).
         public var sameProgramCheck = true
         /// Keep this many reference frames from confident program time, one every `referenceEvery` seconds.
@@ -63,6 +71,12 @@ public final class ModelPipeline {
         public var muteEvent: MuteEvent?
         public var stats: Stats
         public var processingSeconds: Double
+        /// What the counter scans read on this frame (all text, with where it was), for saving and tuning.
+        public var scannedText: [TextItem]
+        /// The straightened screen, when `Options.straightenedWidth` is set.
+        public var straightened: CGImage?
+        /// True while the model isn't asked program-vs-ad because the ad counter decides.
+        public var judgePaused: Bool
     }
 
     /// What the model and the counter scan cost so far.
@@ -74,6 +88,9 @@ public final class ModelPipeline {
         public var sameProgramOverrides = 0
         public var counterScans = 0
         public var counterScanSeconds = 0.0
+        public var fullScans = 0
+        public var fullScanSeconds = 0.0
+        public var counterReads = 0
         public var modelCalls: Int { judgeCalls + identifyCalls + sameProgramChecks }
         public init() {}
     }
@@ -103,6 +120,9 @@ public final class ModelPipeline {
     private var unsureSince: Double?
     private var references: [(time: Double, image: CGImage)] = []
     private var lastScanAt = -Double.infinity
+    private var lastFullScanAt = -Double.infinity
+    private var scannedText: [TextItem] = []
+    private let textReader = TextReader()
     private var counterSpot: (time: Double, box: NormRect)?
     private var audioClasses: [String] = []
     private var lastPhase: AdBreakTracker.Phase = .unsure
@@ -167,6 +187,7 @@ public final class ModelPipeline {
         }
         if let classes = frame.audioClasses { audioClasses = classes }
         let quad = locator.locate(frame.image, at: frame.time)
+        scannedText = []
         scanCounter(frame, quad: quad)
         return quad
     }
@@ -174,18 +195,38 @@ public final class ModelPipeline {
     // MARK: - Ad counter
 
     private func scanCounter(_ frame: AnalysisFrame, quad: ScreenQuad?) {
-        guard options.counterScanInterval > 0, quad != nil, locator.status == .locked,
-              frame.time - lastScanAt >= options.counterScanInterval else { return }
-        lastScanAt = frame.time
-        let started = Date()
-        let screen = locator.rectify(frame.image, quad: quad, size: markerScanner.renderSize)
-        let scan = markerScanner.scan(screen, at: frame.time)
-        stats.counterScans += 1
-        stats.counterScanSeconds += Date().timeIntervalSince(started)
+        guard quad != nil, locator.status == .locked else { return }
+        var items: [TextItem] = []
+        if options.counterScanInterval > 0, frame.time - lastScanAt >= options.counterScanInterval {
+            lastScanAt = frame.time
+            let started = Date()
+            let screen = locator.rectify(frame.image, quad: quad, size: markerScanner.renderSize)
+            items += markerScanner.scan(screen, at: frame.time).items
+            stats.counterScans += 1
+            stats.counterScanSeconds += Date().timeIntervalSince(started)
+        }
+        if options.fullScanInterval > 0, frame.time - lastFullScanAt >= options.fullScanInterval {
+            lastFullScanAt = frame.time
+            let started = Date()
+            let size = CGSize(width: 1920, height: 1080)
+            let screen = locator.rectify(frame.image, quad: quad, size: size)
+            if let cg = context.createCGImage(screen, from: CGRect(origin: .zero, size: size)) {
+                items += textReader.read(cg)
+            }
+            stats.fullScans += 1
+            stats.fullScanSeconds += Date().timeIntervalSince(started)
+        }
+        guard !items.isEmpty else { return }
+        scannedText = items
         let hint = counterSpot.flatMap { frame.time - $0.time < 60 ? $0.box : nil }
-        for m in MarkerParser.parse(scan.items, counterHint: hint) where m.kind == .adCounter || m.kind == .skipAd {
+        if let m = MarkerParser.parse(items, counterHint: hint).first(where: { $0.kind == .adCounter || $0.kind == .skipAd }) {
             if m.kind == .adCounter { counterSpot = (frame.time, m.box) }
+            stats.counterReads += 1
+            let wasGated = tracker.counterGated
             tracker.addCounter(m.summary, remainingSeconds: m.remainingSeconds, at: frame.time)
+            if !wasGated {
+                events.append(StatusEvent(time: frame.time, message: "Ad counter seen (\(m.summary)): from now on the counter decides"))
+            }
         }
     }
 
@@ -215,6 +256,8 @@ public final class ModelPipeline {
     private func makeQuestion(_ frame: AnalysisFrame, quad: ScreenQuad?) -> Next? {
         guard judge != nil, quad != nil, locator.status == .locked else { return nil }
         let out = tracker.output(at: frame.time)
+        let identifyNow = identifyDue(at: frame.time, phase: out.phase)
+        if judgePaused && !identifyNow { return nil }
         let calm = out.phase == .program && out.evidence < -0.3
         let interval = calm ? options.programInterval : options.suspiciousInterval
         guard frame.time - lastAskedAt >= interval else { return nil }
@@ -224,7 +267,7 @@ public final class ModelPipeline {
         lastAskedAt = frame.time
         let thumb = Self.thumbnail(image)
         defer { lastThumb = thumb }
-        let identify = identifyDue(at: frame.time, phase: out.phase)
+        let identify = identifyNow
         if !identify, let last = lastThumb, let v = lastVerdict, Self.difference(last, thumb) < options.unchangedBelow {
             stats.reusedAnswers += 1
             var again = v
@@ -237,7 +280,7 @@ public final class ModelPipeline {
         // Not for live sports (the scorebug decides), and not on-demand (there only the ad counter starts a break).
         let check = options.sameProgramCheck && card != nil && card?.kind != .liveSports && card?.mode == .live
         return .ask(Question(image: image, time: frame.time,
-                             context: card?.promptContext(audio: audioClasses),
+                             context: card?.promptContext(audio: audioClasses, counterVisible: tracker.counterText != nil),
                              identify: identify,
                              reference: check ? references.last?.image : nil,
                              title: card?.title))
@@ -332,8 +375,19 @@ public final class ModelPipeline {
                       judgeError: answer?.error, judgeInput: input, screenStatus: locator.status, screenQuad: quad,
                       cameraPreview: cameraPreview(frame.image), card: card, audioClasses: audioClasses,
                       sound: soundState, soundLevelDB: sound.levelDB, muteEvent: muteEvent, stats: stats,
-                      processingSeconds: Date().timeIntervalSince(started))
+                      processingSeconds: Date().timeIntervalSince(started), scannedText: scannedText,
+                      straightened: straightened(frame, quad: quad), judgePaused: judgePaused)
     }
+
+    private func straightened(_ frame: AnalysisFrame, quad: ScreenQuad?) -> CGImage? {
+        guard let w = options.straightenedWidth, quad != nil else { return nil }
+        let size = CGSize(width: w, height: (w * 9 / 16).rounded())
+        let screen = locator.rectify(frame.image, quad: quad, size: size)
+        return context.createCGImage(screen, from: CGRect(origin: .zero, size: size))
+    }
+
+    /// The ad counter decides (on-demand), so the model isn't asked program-vs-ad.
+    private var judgePaused: Bool { options.pauseJudgeWhenCounterDecides && tracker.mode == .onDemand }
 
     // MARK: - Program card
 
@@ -343,6 +397,7 @@ public final class ModelPipeline {
         guard identifyAnswers.count >= min(2, options.identifyAtStart), let voted = ProgramCard.vote(identifyAnswers),
               voted != modelCard else { return }
         let changedTitle = voted.title.lowercased() != modelCard?.title.lowercased()
+        if changedTitle, modelCard != nil { tracker.resetCounterGate() }  // a different program: re-learn its ads
         modelCard = voted
         if changedTitle, userCard == nil {
             events.append(StatusEvent(time: t, message: "Watching: \(voted.title) (\(voted.kind.rawValue), \(voted.mode.rawValue))"))

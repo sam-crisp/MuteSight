@@ -80,6 +80,9 @@ final class MacController: ObservableObject {
     private var task: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var startedAt = Date()
+    private var recorder: SessionRecorder?
+    @Published var sessionFolder: URL?
+    @Published var judgePaused = false
 
     init() {
         refreshCameras()
@@ -227,6 +230,8 @@ final class MacController: ObservableObject {
         task = nil
         source = nil
         running = false
+        recorder?.finish()
+        recorder = nil
     }
 
     private func run(source: FrameSource, name: String, onEnd: (() -> Void)? = nil) {
@@ -244,6 +249,10 @@ final class MacController: ObservableObject {
         startedAt = Date()
         var options = ModelPipeline.Options()
         options.cameraPreviewWidth = 640
+        options.straightenedWidth = 960
+        recorder = SessionRecorder(name: name)
+        sessionFolder = recorder?.directory
+        let recorder = self.recorder
         let pipeline = ModelPipeline(options: options, judge: modelState == .ready ? judge : nil)
         self.pipeline = pipeline
         pipeline.setUserCard(userCard)
@@ -252,6 +261,7 @@ final class MacController: ObservableObject {
             for await frame in source.frames() {
                 if Task.isCancelled { break }
                 let out = pipeline.process(frame)
+                recorder?.record(out)
                 let events = pipeline.events
                 await MainActor.run { self?.apply(out, events: events) }
             }
@@ -265,6 +275,7 @@ final class MacController: ObservableObject {
     private func apply(_ out: ModelPipeline.Output, events: [StatusEvent]) {
         tracker = out.tracker
         card = out.card
+        judgePaused = out.judgePaused
         audioClasses = out.audioClasses
         stats = out.stats
         screenStatus = out.screenStatus
@@ -351,6 +362,10 @@ struct MacContentView: View {
                 Text(controller.cameraStatus).font(.callout.weight(.semibold)).foregroundStyle(.yellow)
             }
             Text(controller.cameraAccess).font(.footnote).foregroundStyle(.secondary)
+            if let folder = controller.sessionFolder {
+                Button("Show this session's recording") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+                    .buttonStyle(.link).font(.footnote)
+            }
             if let error = controller.errorMessage {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
@@ -386,6 +401,17 @@ struct BreakStateView: View {
             }
             if let counter = t?.counterText {
                 Label(counter, systemImage: "timer").font(.callout.weight(.semibold)).foregroundStyle(.red)
+            }
+            if let t {
+                HStack(spacing: 6) {
+                    Text(t.mode == .live ? "LIVE MODE" : "COUNTER MODE")
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill((t.mode == .live ? Color.orange : Color.blue).opacity(0.25)))
+                    Text(t.mode == .live ? "the model decides, because \(t.modeReason)"
+                                         : "only the ad counter starts a break, because \(t.modeReason)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Divider()
             ProgramCardView()
@@ -457,6 +483,10 @@ struct ModelPanel: View {
                         Text(v.clues).font(.callout).foregroundStyle(.secondary).lineLimit(5)
                     } else {
                         Text("No answer yet (the model starts once the TV is locked)").foregroundStyle(.secondary)
+                    }
+                    if controller.judgePaused {
+                        Text("Paused: the ad counter decides now (the model only re-identifies the program now and then)")
+                            .font(.caption).foregroundStyle(.blue)
                     }
                     if let e = controller.judgeError {
                         Text(e).font(.caption).foregroundStyle(.orange).lineLimit(2)

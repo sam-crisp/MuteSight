@@ -5,15 +5,15 @@ import Foundation
 
 /// Writes the straightened TV picture (what the detectors and the model see) to an H.264 movie, so a clip of just
 /// the TV screen can be sent to any model later.
-final class TVVideoWriter {
+public final class TVVideoWriter {
     private let writer: AVAssetWriter
     private let input: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
-    let size: CGSize
+    public let size: CGSize
     private var started = false
     private var lastTime = -Double.infinity
 
-    init(url: URL, size: CGSize = CGSize(width: 768, height: 432)) throws {
+    public init(url: URL, size: CGSize = CGSize(width: 768, height: 432)) throws {
         try? FileManager.default.removeItem(at: url)
         self.size = size
         writer = try AVAssetWriter(outputURL: url, fileType: url.pathExtension.lowercased() == "mov" ? .mov : .mp4)
@@ -31,7 +31,7 @@ final class TVVideoWriter {
         writer.add(input)
     }
 
-    func append(_ image: CGImage, at time: Double) {
+    public func append(_ image: CGImage, at time: Double) {
         guard time > lastTime else { return }
         if !started {
             writer.startWriting()
@@ -56,7 +56,7 @@ final class TVVideoWriter {
         lastTime = time
     }
 
-    func finish() async {
+    public func finish() async {
         guard started else { return }
         input.markAsFinished()
         await writer.finishWriting()

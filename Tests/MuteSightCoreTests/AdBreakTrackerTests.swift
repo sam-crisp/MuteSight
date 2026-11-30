@@ -195,3 +195,41 @@ final class ProgramCardTests: XCTestCase {
         XCTAssertEqual(t.addCounter("Ad 1 of 3", remainingSeconds: nil, at: 10).phase, .adBreak)
     }
 }
+
+final class CounterGateTests: XCTestCase {
+    func v(_ label: JudgeVerdict.Label, _ t: Double, conf: Double = 0.9) -> JudgeVerdict {
+        JudgeVerdict(label: label, confidence: conf, clues: label.rawValue, time: t)
+    }
+
+    func testStreamingServiceMeansOnDemandEvenWhenTheModelSaysLive() {
+        // "Saturday Night Live" on Peacock: the model reads "Live" in the title.
+        let card = ProgramCard(title: "Saturday Night Live", kind: .sketchComedy, service: "Peacock", modelSaysLive: true)
+        XCTAssertEqual(card.mode, .onDemand)
+        XCTAssertTrue(card.modeAndReason.reason.contains("Peacock"))
+        var choice = card
+        choice.modeOverride = .live
+        XCTAssertEqual(choice.mode, .live, "Sam's choice still wins")
+    }
+
+    func testSeeingACounterSwitchesToCounterModeForGood() {
+        var t = AdBreakTracker()
+        t.card = ProgramCard(title: "Some show", kind: .drama, modelSaysLive: true)   // identified as live
+        XCTAssertEqual(t.mode, .live)
+        for i in 0..<5 { t.add(v(.program, Double(i) * 2)) }
+        t.addCounter("Ad 1 of 2 · 0:15", remainingSeconds: 15, at: 10)
+        XCTAssertEqual(t.mode, .onDemand)
+        XCTAssertTrue(t.modeAndReason.reason.contains("ad counter"))
+        XCTAssertEqual(t.output(at: 30).phase, .program, "counter gone and countdown over")
+        // From now on the model alone can't start a break (a parody sketch).
+        var out: AdBreakTracker.Output!
+        for i in 0..<8 { out = t.add(v(.ad, 40 + Double(i) * 2)) }
+        XCTAssertEqual(out.phase, .program)
+        XCTAssertTrue(out.reason.contains("no ad counter"))
+    }
+
+    func testPromptSaysWhetherTheCounterIsVisible() {
+        let c = ProgramCard(title: "SNL", kind: .sketchComedy, service: "Peacock")
+        XCTAssertTrue(c.promptContext(counterVisible: true).contains("IS visible"))
+        XCTAssertTrue(c.promptContext(counterVisible: false).contains("is NOT visible"))
+    }
+}
