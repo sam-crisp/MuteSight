@@ -75,6 +75,7 @@ public final class ModelPipeline {
         public var counterScans = 0
         public var counterScanSeconds = 0.0
         public var modelCalls: Int { judgeCalls + identifyCalls + sameProgramChecks }
+        public init() {}
     }
 
     public var options: Options
@@ -233,7 +234,8 @@ public final class ModelPipeline {
             return .reuse(again)
         }
         let card = self.card
-        let check = options.sameProgramCheck && card != nil && card?.kind != .liveSports
+        // Not for live sports (the scorebug decides), and not on-demand (there only the ad counter starts a break).
+        let check = options.sameProgramCheck && card != nil && card?.kind != .liveSports && card?.mode == .live
         return .ask(Question(image: image, time: frame.time,
                              context: card?.promptContext(audio: audioClasses),
                              identify: identify,
@@ -301,7 +303,7 @@ public final class ModelPipeline {
         if let v = verdict {
             if !v.reused { lastVerdict = v }
             let audience = audioClasses.contains { $0.contains("laugh") || $0.contains("applause") }
-            if v.cues.adBadge == true, !v.reused {
+            if v.cues.adBadge == true, v.label == .ad, v.confidence >= 0.8, !v.reused {
                 tracker.addCounter("Ad badge (seen by the model)", remainingSeconds: nil, at: t)
             }
             trackerOut = tracker.add(v, matchesProgram: matchesProgram(v.cues.programHint ?? v.clues), audience: audience)

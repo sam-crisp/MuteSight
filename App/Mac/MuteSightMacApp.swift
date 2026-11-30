@@ -47,7 +47,12 @@ final class MacController: ObservableObject {
 
     @Published var modelState: ModelState = .checking
     @Published var tracker: AdBreakTracker.Output?
-    @Published var programIdentity: String?
+    @Published var card: ProgramCard?
+    @Published var audioClasses: [String] = []
+    @Published var stats = ModelPipeline.Stats()
+    /// "Watching:" as Sam typed it, and the Live / On-demand / Auto choice. Kept between launches.
+    @Published var watchingText: String = UserDefaults.standard.string(forKey: "watching") ?? ""
+    @Published var modeChoice: String = UserDefaults.standard.string(forKey: "modeChoice") ?? "auto"
     @Published var judgeInput: CGImage?
     @Published var verdict: JudgeVerdict?
     @Published var judgeError: String?
@@ -57,7 +62,6 @@ final class MacController: ObservableObject {
     @Published var sound: SoundEstimator.State = .unknown
     @Published var soundLevelDB: Double?
     @Published var callsPerMinute: Double = 0
-    @Published var reusedAnswers = 0
     @Published var events: [StatusEvent] = []
     @Published var running = false
     @Published var sourceName = ""
@@ -114,6 +118,35 @@ final class MacController: ObservableObject {
             }
         }
         cameraAccess = "Camera: \(text(AVCaptureDevice.authorizationStatus(for: .video))) · Microphone: \(text(AVCaptureDevice.authorizationStatus(for: .audio)))"
+    }
+
+    /// Sam's "Watching:" text and mode choice → the program card (empty text and Auto = let the model decide).
+    func applyWatching() {
+        UserDefaults.standard.set(watchingText, forKey: "watching")
+        UserDefaults.standard.set(modeChoice, forKey: "modeChoice")
+        pipeline?.setUserCard(userCard)
+    }
+
+    var userCard: ProgramCard? {
+        let title = watchingText.trimmingCharacters(in: .whitespaces)
+        let mode = ProgramCard.Mode(rawValue: modeChoice)
+        guard !title.isEmpty || mode != nil else { return nil }
+        if title.isEmpty, var c = card { c.modeOverride = mode; return c }
+        var c = ProgramCard(title: title.isEmpty ? "unknown program" : title, kind: Self.guessKind(title), modeOverride: mode, fromUser: true)
+        if let model = card, model.title.lowercased() == title.lowercased() { c.service = model.service; c.look = model.look }
+        return c
+    }
+
+    /// A quick guess at the kind from a typed title (the model's own card fills in more when it agrees).
+    static func guessKind(_ title: String) -> ProgramCard.Kind {
+        let t = title.lowercased()
+        if ["snl", "saturday night live", "sketch", "mad tv", "key & peele", "portlandia"].contains(where: { t.contains($0) }) { return .sketchComedy }
+        if ["tonight show", "late show", "late night", "daily show", "kimmel", "fallon", "colbert"].contains(where: { t.contains($0) }) { return .talkShow }
+        if [" vs ", " vs.", "football", "basketball", "baseball", "hockey", "soccer", "nfl", "nba", "mlb", "nhl", "game"].contains(where: { t.contains($0) }) { return .liveSports }
+        if ["news"].contains(where: { t.contains($0) }) { return .news }
+        if ["office", "friends", "seinfeld", "sitcom", "brooklyn", "parks and rec", "modern family"].contains(where: { t.contains($0) }) { return .sitcom }
+        if ["movie", "film"].contains(where: { t.contains($0) }) { return .movie }
+        return .other
     }
 
     /// Forget the TV outline and look for it again.
@@ -207,12 +240,13 @@ final class MacController: ObservableObject {
         judgeInput = nil
         cameraPreview = nil
         screenQuad = nil
-        programIdentity = nil
+        card = nil
         startedAt = Date()
         var options = ModelPipeline.Options()
         options.cameraPreviewWidth = 640
         let pipeline = ModelPipeline(options: options, judge: modelState == .ready ? judge : nil)
         self.pipeline = pipeline
+        pipeline.setUserCard(userCard)
 
         task = Task.detached(priority: .userInitiated) { [weak self] in
             for await frame in source.frames() {
@@ -230,7 +264,9 @@ final class MacController: ObservableObject {
 
     private func apply(_ out: ModelPipeline.Output, events: [StatusEvent]) {
         tracker = out.tracker
-        programIdentity = out.programIdentity
+        card = out.card
+        audioClasses = out.audioClasses
+        stats = out.stats
         screenStatus = out.screenStatus
         cameraPreview = out.cameraPreview
         screenQuad = out.screenQuad
@@ -239,9 +275,8 @@ final class MacController: ObservableObject {
         judgeError = out.judgeError
         sound = out.sound
         soundLevelDB = out.soundLevelDB
-        reusedAnswers = out.reusedAnswers
         let minutes = max(1.0 / 60, Date().timeIntervalSince(startedAt) / 60)
-        callsPerMinute = Double(out.modelCalls) / minutes
+        callsPerMinute = Double(out.stats.modelCalls) / minutes
         self.events = events.suffix(30).reversed()
         if let press = out.muteEvent {
             // A short sound when a mute or unmute press is noticed.
@@ -349,12 +384,18 @@ struct BreakStateView: View {
             if let reason = t?.reason {
                 Text(reason).font(.callout).foregroundStyle(.secondary).lineLimit(4)
             }
-            Divider()
-            LabeledContent("Watching") {
-                Text(controller.programIdentity ?? "Learning…").foregroundStyle(.secondary)
+            if let counter = t?.counterText {
+                Label(counter, systemImage: "timer").font(.callout.weight(.semibold)).foregroundStyle(.red)
             }
+            Divider()
+            ProgramCardView()
+            Divider()
             LabeledContent("TV sound") {
                 Text(soundText).foregroundStyle(.secondary)
+            }
+            LabeledContent("Hearing") {
+                Text(controller.audioClasses.isEmpty ? "–" : controller.audioClasses.joined(separator: ", "))
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(14)
@@ -387,7 +428,9 @@ struct ModelPanel: View {
                 }
                 Spacer()
                 if controller.running {
-                    Text(String(format: "%.0f calls/min · %d reused", controller.callsPerMinute, controller.reusedAnswers))
+                    let st = controller.stats
+                    Text(String(format: "%.0f calls/min · %d reused · %d identify · %d same-show checks",
+                                controller.callsPerMinute, st.reusedAnswers, st.identifyCalls, st.sameProgramChecks))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -481,5 +524,43 @@ struct CameraOutlineView: View {
             }
         }
         .aspectRatio(16 / 9, contentMode: .fit)
+    }
+}
+
+/// What's being watched: the model's program card, plus Sam's "Watching:" field and the Live / On-demand / Auto choice.
+struct ProgramCardView: View {
+    @EnvironmentObject var controller: MacController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Watching:").font(.callout.weight(.semibold))
+                TextField("type the show to override (e.g. SNL)", text: $controller.watchingText)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { controller.applyWatching() }
+            }
+            Picker("Mode", selection: $controller.modeChoice) {
+                Text("Auto").tag("auto")
+                Text("Live").tag(ProgramCard.Mode.live.rawValue)
+                Text("On-demand").tag(ProgramCard.Mode.onDemand.rawValue)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: controller.modeChoice) { _, _ in controller.applyWatching() }
+            if let c = controller.card {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(c.title).font(.headline)
+                    Text([c.kind.rawValue, c.service, c.mode == .live ? "LIVE" : "ON-DEMAND"].compactMap { $0 }.joined(separator: " · "))
+                        .font(.callout).foregroundStyle(c.mode == .live ? .orange : .blue)
+                    if let look = c.look { Text(look).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                    Text(c.fromUser ? "From what you typed" : "Identified by the model")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if c.mode == .onDemand {
+                        Text("On-demand: only the service's Ad counter starts a break.").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text(controller.running ? "Identifying the program…" : "Not watching").font(.callout).foregroundStyle(.secondary)
+            }
+        }
     }
 }

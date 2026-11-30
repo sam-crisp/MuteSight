@@ -125,7 +125,9 @@ public struct JudgeVerdict: Equatable, Codable, Sendable {
             if c.networkBug == nil, has(["espn", "network logo", "channel logo"]) { c.networkBug = true }
             if c.brandLogo == nil, has(["logo", "brand", "tagline", "slogan"]), !has(["network logo", "channel logo"]) { c.brandLogo = true }
             if c.smallPrint == nil, has(["$", "www", ".com", "phone number", "price", "fine print", "disclaimer", "offer"]) { c.smallPrint = true }
-            if c.adBadge == nil, has(["ad counter", "ad badge", "'ad'", "\"ad\"", "ad label", "ad countdown", "ad timer"]) { c.adBadge = true }
+            // Only a positive mention ("shows the 'Ad' badge"), not "no ad counter" or "without an ad label".
+            if c.adBadge == nil, has(["ad counter", "ad badge", "'ad'", "\"ad\"", "ad label", "ad countdown", "ad timer"]),
+               !has(["no ad", "without", "not ", "lacks", "absence", "isn't", "there is no", "no visible"]) { c.adBadge = true }
             return c
         }
 
